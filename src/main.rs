@@ -27,6 +27,8 @@ enum Commands {
         #[arg(short, long, default_value_t = 500)]
         duration_ms: u64,
     },
+    /// Run environment, binary, DNS, and config diagnostics
+    Doctor,
     /// Print server version info
     Version,
 }
@@ -45,13 +47,16 @@ async fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => {
-            cinder::api::serve(cfg).await?;
+            cinder::api::serve_with_path(cfg, cli.config).await?;
         }
         Commands::Bench {
             players,
             duration_ms,
         } => {
             cinder::bench::run(players, duration_ms).await?;
+        }
+        Commands::Doctor => {
+            cinder::doctor::run(&cfg).await?;
         }
         Commands::Version => {
             println!("cinder {} (Lavalink API v4)", env!("CARGO_PKG_VERSION"));

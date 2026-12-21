@@ -19,6 +19,8 @@ http = true
 soundcloud = true
 youtube = true
 spotify = true
+allow_private_http = false
+sponsorblock = true
 yt_dlp_path = "yt-dlp"
 spotify_client_id = ""
 spotify_client_secret = ""
@@ -26,3 +28,10 @@ spotify_client_secret = ""
 [voice]
 dave_enabled = true
 encryption_mode = "aead_xchacha20_poly1305_rtpsize"
+
+# Optional multi-tenant API keys (commented out by default)
+# [[tenants]]
+# name = "bot-a"
+# password = "tenant-secret-password"
+# max_players = 50
+# allowed_sources = ["http", "youtube", "soundcloud", "spotify"]

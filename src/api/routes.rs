@@ -2,19 +2,20 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::Config;
 use crate::protocol::{
     decode_track, ErrorResponse, GitInfo, InfoResponse, LoadResult, RoutePlannerStatus, Track,
     UpdatePlayerRequest, UpdateSessionRequest, VersionInfo,
 };
 use crate::session::SessionError;
 
-use super::AppState;
+use super::{AppState, AuthIdentity};
 
 pub const LAVALINK_VERSION: &str = "4.0.8";
 
@@ -55,18 +56,66 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
+pub async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": LAVALINK_VERSION,
+        "uptimeMs": state.started_at.elapsed().as_millis() as u64,
+    }))
+}
+
+pub async fn reload_config(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthIdentity>,
+) -> Response {
+    if !auth.is_admin {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "/v4/config/reload",
+            "Admin authorization required to reload config",
+        );
+    }
+
+    match Config::load(state.config_path.as_deref()) {
+        Ok(new_cfg) => {
+            *state.config.write().await = new_cfg;
+            (StatusCode::OK, Json(serde_json::json!({ "reloaded": true }))).into_response()
+        }
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/v4/config/reload",
+            format!("Failed to reload config: {}", err),
+        ),
+    }
+}
+
+pub async fn list_presets() -> Json<serde_json::Value> {
+    Json(serde_json::json!([
+        { "name": "flat", "description": "Default neutral audio output" },
+        { "name": "bassboost", "description": "Boosted low frequencies (+12dB sub-bass)" },
+        { "name": "nightcore", "description": "Faster tempo and higher pitch" },
+        { "name": "vaporwave", "description": "Slower tempo and lower pitch" },
+        { "name": "karaoke", "description": "Vocal attenuation filter" },
+        { "name": "8d", "description": "Rotating spatial audio effect" },
+        { "name": "soft", "description": "Gentle low-pass smoothing" },
+        { "name": "pop", "description": "Bright mid-range vocal emphasis" },
+        { "name": "treblebass", "description": "V-shaped bass and treble boost" }
+    ]))
+}
+
 pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
+    let cfg = state.config.read().await;
     let mut source_managers = Vec::new();
-    if state.config.sources.http {
+    if cfg.sources.http {
         source_managers.push("http".to_string());
     }
-    if state.config.sources.soundcloud {
+    if cfg.sources.soundcloud {
         source_managers.push("soundcloud".to_string());
     }
-    if state.config.sources.youtube {
+    if cfg.sources.youtube {
         source_managers.push("youtube".to_string());
     }
-    if state.config.sources.spotify {
+    if cfg.sources.spotify {
         source_managers.push("spotify".to_string());
     }
 
@@ -123,8 +172,8 @@ pub async fn load_tracks(
     State(state): State<Arc<AppState>>,
     Query(query): Query<LoadTracksQuery>,
 ) -> Json<LoadResult> {
-    let result =
-        crate::sources::load_tracks(&state.http, &state.config, &query.identifier).await;
+    let cfg = state.config.read().await.clone();
+    let result = crate::sources::load_tracks(&state.http, &cfg, &query.identifier).await;
     Json(result)
 }
 
@@ -280,8 +329,8 @@ pub async fn update_player(
                 },
             }
         } else if let Some(ref identifier) = track_req.identifier {
-            let loaded =
-                crate::sources::load_tracks(&state.http, &state.config, identifier).await;
+            let cfg = state.config.read().await.clone();
+            let loaded = crate::sources::load_tracks(&state.http, &cfg, identifier).await;
             let track = match loaded {
                 LoadResult::Track(data) => Some(data),
                 LoadResult::Search(mut data) => {

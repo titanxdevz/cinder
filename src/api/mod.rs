@@ -3,6 +3,7 @@ pub mod routes;
 pub mod ws;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
+use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::config::Config;
@@ -22,9 +24,19 @@ use crate::session::SessionManager;
 
 use self::metrics::SystemMonitor;
 
+/// Authenticated caller identity attached to request extensions by `auth_middleware`.
+#[derive(Debug, Clone)]
+pub struct AuthIdentity {
+    pub is_admin: bool,
+    pub tenant_name: String,
+    pub max_players: Option<usize>,
+    pub allowed_sources: Option<Vec<String>>,
+}
+
 /// Shared server state passed to Axum handlers and middleware.
 pub struct AppState {
-    pub config: Config,
+    pub config: Arc<RwLock<Config>>,
+    pub config_path: Option<PathBuf>,
     pub sessions: Arc<SessionManager>,
     pub http: reqwest::Client,
     pub monitor: Arc<SystemMonitor>,
@@ -44,7 +56,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn auth_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let provided = req
@@ -53,7 +65,42 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    if !constant_time_eq(provided.as_bytes(), state.config.server.password.as_bytes()) {
+    let identity = if !provided.is_empty() {
+        let cfg = state.config.read().await;
+        if !cfg.server.password.is_empty()
+            && constant_time_eq(provided.as_bytes(), cfg.server.password.as_bytes())
+        {
+            Some(AuthIdentity {
+                is_admin: true,
+                tenant_name: "admin".to_string(),
+                max_players: None,
+                allowed_sources: None,
+            })
+        } else {
+            cfg.tenants.iter().find_map(|tenant| {
+                if !tenant.password.is_empty()
+                    && constant_time_eq(provided.as_bytes(), tenant.password.as_bytes())
+                {
+                    Some(AuthIdentity {
+                        is_admin: false,
+                        tenant_name: tenant.name.clone(),
+                        max_players: Some(tenant.max_players),
+                        allowed_sources: if tenant.allowed_sources.is_empty() {
+                            None
+                        } else {
+                            Some(tenant.allowed_sources.clone())
+                        },
+                    })
+                } else {
+                    None
+                }
+            })
+        }
+    } else {
+        None
+    };
+
+    let Some(identity) = identity else {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -67,14 +114,17 @@ async fn auth_middleware(
             path: req.uri().path().to_string(),
         };
         return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
-    }
+    };
 
+    req.extensions_mut().insert(identity);
     next.run(req).await
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    let mut public_routes = Router::new().route("/version", get(routes::version));
-    if state.config.server.metrics_enabled {
+pub fn build_router(state: Arc<AppState>, metrics_enabled: bool) -> Router {
+    let mut public_routes = Router::new()
+        .route("/version", get(routes::version))
+        .route("/v4/health", get(routes::health));
+    if metrics_enabled {
         public_routes = public_routes.route("/metrics", get(routes::metrics));
     }
 
@@ -82,6 +132,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v4/websocket", get(ws::ws_handler))
         .route("/v4/info", get(routes::info))
         .route("/v4/stats", get(routes::stats))
+        .route("/v4/presets", get(routes::list_presets))
+        .route("/v4/config/reload", post(routes::reload_config))
         .route("/v4/loadtracks", get(routes::load_tracks))
         .route("/v4/decodetrack", get(routes::decode_track_handler))
         .route("/v4/decodetracks", post(routes::decode_tracks_handler))
@@ -121,6 +173,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {
+    serve_with_path(cfg, None).await
+}
+
+pub async fn serve_with_path(cfg: Config, config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let started_at = Instant::now();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -135,9 +191,11 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
 
     let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port).parse()?;
     let stats_interval_secs = cfg.lavalink.stats_interval_secs.max(1);
+    let metrics_enabled = cfg.server.metrics_enabled;
 
     let state = Arc::new(AppState {
-        config: cfg,
+        config: Arc::new(RwLock::new(cfg)),
+        config_path,
         sessions: sessions.clone(),
         http,
         monitor: monitor.clone(),
@@ -172,7 +230,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         }
     });
 
-    let app = build_router(state);
+    let app = build_router(state, metrics_enabled);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, lavalink = routes::LAVALINK_VERSION, "Cinder server listening");
 

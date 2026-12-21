@@ -1,5 +1,6 @@
 pub mod http;
 pub mod soundcloud;
+pub mod sponsorblock;
 pub mod spotify;
 pub mod youtube;
 
@@ -88,6 +89,17 @@ pub async fn load_tracks(client: &reqwest::Client, cfg: &Config, identifier: &st
         }
 
         IdentifierKind::Unknown(_) => LoadResult::empty(),
+    }
+}
+
+/// Return the ordered source fallback chain for a primary source manager.
+pub fn parse_fallback_chain(primary: &str) -> Vec<&'static str> {
+    match primary.trim().to_ascii_lowercase().as_str() {
+        "spotify" => vec!["spotify", "youtube", "soundcloud"],
+        "youtube" | "ytm" | "ytmusic" => vec!["youtube", "soundcloud"],
+        "soundcloud" => vec!["soundcloud", "youtube"],
+        "http" => vec!["http"],
+        _ => Vec::new(),
     }
 }
 
@@ -502,5 +514,23 @@ mod tests {
             LoadResult::Error(ex) => assert_eq!(ex.cause, "TrackEncodeError"),
             other => panic!("expected LoadResult::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fallback_chains() {
+        assert_eq!(
+            parse_fallback_chain("spotify"),
+            vec!["spotify", "youtube", "soundcloud"]
+        );
+        assert_eq!(
+            parse_fallback_chain("YouTube"),
+            vec!["youtube", "soundcloud"]
+        );
+        assert_eq!(
+            parse_fallback_chain("soundcloud"),
+            vec!["soundcloud", "youtube"]
+        );
+        assert_eq!(parse_fallback_chain("http"), vec!["http"]);
+        assert!(parse_fallback_chain("unknown").is_empty());
     }
 }

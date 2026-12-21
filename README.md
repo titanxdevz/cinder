@@ -98,9 +98,12 @@ Authenticated endpoints require `Authorization: <server.password>`. Missing or i
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/version` | No | Plain-text Lavalink-compatible version string |
+| `GET` | `/v4/health` | No | Health probe (`status`, `version`, `uptimeMs`) |
 | `GET` | `/metrics` | No | Prometheus exposition metrics (if `metrics_enabled = true`) |
 | `GET` | `/v4/info` | Yes | Server version, source managers, filters, and runtime info |
 | `GET` | `/v4/stats` | Yes | Players, playing players, uptime, memory, CPU, and frame stats |
+| `GET` | `/v4/presets` | Yes | List built-in audio filter presets |
+| `POST` | `/v4/config/reload` | Admin | Hot-reload config from disk without restarting |
 | `GET` | `/v4/loadtracks?identifier=...` | Yes | Resolve a URL or search query (`ytsearch:`, `ytmsearch:`, `scsearch:`, `spsearch:`) |
 | `GET` | `/v4/decodetrack?encodedTrack=...` | Yes | Decode a single base64 Lavalink v4 track |
 | `POST` | `/v4/decodetracks` | Yes | Batch-decode a JSON array of base64 tracks |
@@ -113,6 +116,15 @@ Authenticated endpoints require `Authorization: <server.password>`. Missing or i
 | `POST` | `/v4/routeplanner/free/address` | Yes | Unmark a failed address (`204`) |
 | `POST` | `/v4/routeplanner/free/all` | Yes | Unmark all failed addresses (`204`) |
 | `GET` | `/v4/websocket` | Yes | Lavalink v4 event/stats WebSocket |
+
+## v0.2 Features
+
+- **`cinder doctor`**: CLI diagnostics command to check runtime environment, tools (`ffmpeg`, `yt-dlp`), and configuration.
+- **`GET /v4/health`**: Unauthenticated liveness probe returning `{"status":"ok","version":"4.0.8","uptimeMs":...}`.
+- **`GET /v4/presets`**: Authenticated endpoint returning built-in audio filter presets.
+- **`POST /v4/config/reload`**: Admin-authenticated hot reload that re-reads the config file and swaps it safely via `RwLock<Config>` without restarting.
+- **Multi-tenant `[[tenants]]`**: Define additional API keys in `cinder.toml` with per-tenant `name`, `password`, `max_players`, and `allowed_sources`.
+- **SSRF guard**: Direct HTTP track loading resolves DNS before issuing `HEAD` requests and blocks loopback, private, link-local, multicast, unspecified, and IPv4-mapped IPv6 addresses (disable only via `CINDER_ALLOW_PRIVATE_HTTP=1` or `allow_private_http = true`).
 
 ## Lavalink v4 Drop-In Notes
 

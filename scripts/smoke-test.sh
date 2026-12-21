@@ -62,6 +62,13 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
+# 0. CLI diagnostics (cinder doctor)
+if "${BIN}" doctor >/dev/null 2>&1; then
+  pass "CLI cinder doctor -> exit 0"
+else
+  fail "CLI cinder doctor -> non-zero exit"
+fi
+
 # 1. GET /version
 ver_body="$(curl -sS -w '\n%{http_code}' "${BASE_URL}/version")"
 ver_code="$(tail -n1 <<<"${ver_body}")"
@@ -118,7 +125,26 @@ else
   fail "GET /v4/sessions/test/players -> ${players_code} (expected 200 or 404)"
 fi
 
-# 7. GET /metrics
+# 7. GET /v4/health
+health_body="$(curl -sS -w '\n%{http_code}' "${BASE_URL}/v4/health")"
+health_code="$(tail -n1 <<<"${health_body}")"
+health_json="$(sed '$d' <<<"${health_body}")"
+if [[ "${health_code}" == "200" && "${health_json}" == *"ok"* ]]; then
+  pass "GET /v4/health -> ${health_code}"
+else
+  fail "GET /v4/health -> ${health_code} (body: ${health_json})"
+fi
+
+# 8. GET /v4/presets
+presets_body="$(curl -sS -w '\n%{http_code}' -H "Authorization: ${PASSWORD}" "${BASE_URL}/v4/presets")"
+presets_code="$(tail -n1 <<<"${presets_body}")"
+if [[ "${presets_code}" == "200" ]]; then
+  pass "GET /v4/presets -> ${presets_code}"
+else
+  fail "GET /v4/presets -> ${presets_code}"
+fi
+
+# 9. GET /metrics
 metrics_body="$(curl -sS -w '\n%{http_code}' "${BASE_URL}/metrics")"
 metrics_code="$(tail -n1 <<<"${metrics_body}")"
 metrics_text="$(sed '$d' <<<"${metrics_body}")"

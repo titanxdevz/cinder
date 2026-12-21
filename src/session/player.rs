@@ -25,6 +25,10 @@ pub struct Player {
     pub last_updated: Instant,
     pub connected: bool,
     pub ping: i64,
+    #[allow(dead_code)]
+    pub active_preset: Option<String>,
+    #[allow(dead_code)]
+    pub source_circuit_note: Option<String>,
 }
 
 impl Player {
@@ -41,7 +45,19 @@ impl Player {
             last_updated: Instant::now(),
             connected: false,
             ping: -1,
+            active_preset: None,
+            source_circuit_note: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_active_preset(&mut self, preset: Option<String>) {
+        self.active_preset = preset;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_source_circuit_note(&mut self, note: Option<String>) {
+        self.source_circuit_note = note;
     }
 
     pub fn is_playing(&self) -> bool {
@@ -195,8 +211,16 @@ impl Player {
         outcome
     }
 
-    /// Emits a `TrackEndEvent` if a track was active when destroying the player.
+    /// Emits a `TrackEndEvent` if a track was active when destroying the player,
+    /// and clears playback/preset state cleanly.
     pub fn take_destroyed_event(&mut self) -> Option<OutgoingMessage> {
+        self.position = 0;
+        self.end_time = None;
+        self.paused = false;
+        self.connected = false;
+        self.active_preset = None;
+        self.source_circuit_note = None;
+        self.filters = Filters::default();
         self.track.take().map(|track| {
             OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
                 guild_id: self.guild_id.clone(),

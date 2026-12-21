@@ -12,6 +12,18 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub tenants: Vec<TenantConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantConfig {
+    pub name: String,
+    pub password: String,
+    #[serde(default = "default_max_players")]
+    pub max_players: usize,
+    #[serde(default)]
+    pub allowed_sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +74,10 @@ pub struct SourcesConfig {
     pub spotify_client_id: String,
     #[serde(default)]
     pub spotify_client_secret: String,
+    #[serde(default)]
+    pub allow_private_http: bool,
+    #[serde(default = "default_true")]
+    pub sponsorblock: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +110,7 @@ impl Default for Config {
             lavalink: LavalinkConfig::default(),
             sources: SourcesConfig::default(),
             voice: VoiceConfig::default(),
+            tenants: Vec::new(),
         }
     }
 }
@@ -134,6 +151,8 @@ impl Default for SourcesConfig {
             yt_dlp_path: default_yt_dlp(),
             spotify_client_id: String::new(),
             spotify_client_secret: String::new(),
+            allow_private_http: false,
+            sponsorblock: true,
         }
     }
 }
