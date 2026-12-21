@@ -1,0 +1,28 @@
+[server]
+host = "0.0.0.0"
+port = 2333
+password = "youshallnotpass"
+metrics_enabled = true
+
+[lavalink]
+session_timeout_secs = 60
+stats_interval_secs = 60
+max_players_per_session = 500
+buffer_duration_ms = 400
+frame_buffer_duration_ms = 5000
+opus_encoding_quality = 10
+resampling_quality = "HIGH"
+track_stuck_threshold_ms = 10000
+
+[sources]
+http = true
+soundcloud = true
+youtube = true
+spotify = true
+yt_dlp_path = "yt-dlp"
+spotify_client_id = ""
+spotify_client_secret = ""
+
+[voice]
+dave_enabled = true
+encryption_mode = "aead_xchacha20_poly1305_rtpsize"

@@ -1,0 +1,208 @@
+pub mod metrics;
+pub mod routes;
+pub mod ws;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::{
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+    Json, Router,
+};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+use crate::config::Config;
+use crate::protocol::ErrorResponse;
+use crate::session::SessionManager;
+
+use self::metrics::SystemMonitor;
+
+/// Shared server state passed to Axum handlers and middleware.
+pub struct AppState {
+    pub config: Config,
+    pub sessions: Arc<SessionManager>,
+    pub http: reqwest::Client,
+    pub monitor: Arc<SystemMonitor>,
+    pub started_at: Instant,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let provided = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if !constant_time_eq(provided.as_bytes(), state.config.server.password.as_bytes()) {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let body = ErrorResponse {
+            timestamp,
+            status: StatusCode::UNAUTHORIZED.as_u16(),
+            error: "Unauthorized".to_string(),
+            trace: None,
+            message: "Invalid or missing Authorization header".to_string(),
+            path: req.uri().path().to_string(),
+        };
+        return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+    }
+
+    next.run(req).await
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let mut public_routes = Router::new().route("/version", get(routes::version));
+    if state.config.server.metrics_enabled {
+        public_routes = public_routes.route("/metrics", get(routes::metrics));
+    }
+
+    let protected_routes = Router::new()
+        .route("/v4/websocket", get(ws::ws_handler))
+        .route("/v4/info", get(routes::info))
+        .route("/v4/stats", get(routes::stats))
+        .route("/v4/loadtracks", get(routes::load_tracks))
+        .route("/v4/decodetrack", get(routes::decode_track_handler))
+        .route("/v4/decodetracks", post(routes::decode_tracks_handler))
+        .route("/v4/sessions/{sessionId}", patch(routes::update_session))
+        .route(
+            "/v4/sessions/{sessionId}/players",
+            get(routes::list_players),
+        )
+        .route(
+            "/v4/sessions/{sessionId}/players/{guildId}",
+            get(routes::get_player)
+                .patch(routes::update_player)
+                .delete(routes::destroy_player),
+        )
+        .route(
+            "/v4/routeplanner/status",
+            get(routes::routeplanner_status),
+        )
+        .route(
+            "/v4/routeplanner/free/address",
+            post(routes::routeplanner_free_address),
+        )
+        .route(
+            "/v4/routeplanner/free/all",
+            post(routes::routeplanner_free_all),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    public_routes
+        .merge(protected_routes)
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+pub async fn serve(cfg: Config) -> anyhow::Result<()> {
+    let started_at = Instant::now();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("cinder/{} (Lavalink v4)", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let sessions = Arc::new(SessionManager::new(
+        cfg.lavalink.session_timeout_secs,
+        cfg.lavalink.max_players_per_session,
+    ));
+    let monitor = Arc::new(SystemMonitor::new(started_at));
+
+    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port).parse()?;
+    let stats_interval_secs = cfg.lavalink.stats_interval_secs.max(1);
+
+    let state = Arc::new(AppState {
+        config: cfg,
+        sessions: sessions.clone(),
+        http,
+        monitor: monitor.clone(),
+        started_at,
+    });
+
+    // Background periodic stats broadcast, track completion ticks, & expired session reaper.
+    let bg_sessions = sessions;
+    let bg_monitor = monitor;
+    tokio::spawn(async move {
+        let mut stats_tick = tokio::time::interval(Duration::from_secs(stats_interval_secs));
+        let mut sweep_tick = tokio::time::interval(Duration::from_secs(5));
+        let mut player_tick = tokio::time::interval(Duration::from_millis(250));
+        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        player_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = stats_tick.tick() => {
+                    let (_s, players, playing) = bg_sessions.counts();
+                    let stats = bg_monitor.collect_stats(players, playing);
+                    bg_sessions.broadcast_stats(&stats);
+                }
+                _ = player_tick.tick() => {
+                    bg_sessions.tick_players();
+                }
+                _ = sweep_tick.tick() => {
+                    bg_sessions.sweep_expired();
+                }
+            }
+        }
+    });
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, lavalink = routes::LAVALINK_VERSION, "Cinder server listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    tracing::info!("Cinder server stopped cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
