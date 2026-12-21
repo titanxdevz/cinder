@@ -1,47 +1,78 @@
 # Cinder
 
-<p>
-  <a href="https://github.com/titanxdevz/cinder/actions/workflows/ci.yml"><img src="https://github.com/titanxdevz/cinder/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/titanxdevz/cinder/actions/workflows/security.yml"><img src="https://github.com/titanxdevz/cinder/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
-  <a href="https://github.com/titanxdevz/cinder/releases"><img src="https://img.shields.io/badge/Lavalink%20API-v4.0.8-FF6B1A?style=flat-square" alt="Lavalink API v4.0.8" /></a>
-  <img src="https://img.shields.io/badge/Rust-2021-E8E2D6?style=flat-square&logo=rust&logoColor=FF6B1A&labelColor=161311" alt="Rust" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7CC4B8?style=flat-square&labelColor=161311" alt="MIT License" /></a>
-</p>
+<img align="right" src="branding/cinder.svg" width="150" alt="Cinder logo">
 
-Standalone Lavalink v4-compatible audio node written in Rust. Works with existing Lavalink v4 clients (`lavalink-client`, `shoukaku`, `kazagumo`, `riffy`, `wavelink`, `pomice`, `lavalink-rs`) without a JVM or `yt-dlp`.
+A standalone audio sending node compatible with the Lavalink v4 API, written in Rust.
 
----
+Powered by [Symphonia](https://github.com/pdeljanov/Symphonia), [Rubato](https://github.com/HEnquist/rubato), [libopus](https://opus-codec.org/), and [davey](https://crates.io/crates/davey). Sends Discord voice audio directly without requiring a JVM or `yt-dlp`.
+
+## Getting started
+
+* Copy [`cinder.example.toml`](cinder.example.toml) to `cinder.toml` and set a strong `server.password`.
+* Run `./target/release/cinder doctor` to check `libopus`, DNS, DAVE, and SSRF settings.
+* Connect any Lavalink v4 client (see [Client Compatibility](#client-compatibility)).
+* Review [Release Verification](docs/audits/PLAYER_QUALITY_RELEASE.md) and [Quality Audit](docs/audits/PLAYER_QUALITY_AUDIT.md) for current test coverage and known limits.
+
+<details>
+<summary>Table of Contents</summary>
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Client Compatibility](#client-compatibility)
+- [Sources](#sources)
+- [Configuration](#configuration)
+- [Hardware Support](#hardware-support)
+- [Benchmarks](#benchmarks)
+- [Changelog](#changelog)
+- [Versioning policy](#versioning-policy)
+- [License](#license)
+
+</details>
 
 ## Features
 
-- **Drop-in Lavalink v4 API** — REST endpoints, WebSocket ops (`ready`, `stats`, `playerUpdate`, `event`), session resuming, and byte-compatible binary track encoding (v1/v2/v3).
-- **Native audio engine** — Symphonia demuxing/decoding, Rubato resampling, Opus passthrough, `libopus` encoding (configurable bitrate/complexity), float PCM mix & 15-band EQ, stereo-linked limiter, and 20 ms crossfade.
-- **Discord Voice v8 + DAVE E2EE** — Voice Gateway v8 handshake, UDP IP discovery, `aead_xchacha20_poly1305_rtpsize` transport sealing, and MLS encryption via `davey`.
-- **Built-in sources & extras** — YouTube InnerTube (search, videos, playlists, Radio mix), JioSaavn, Deezer, Spotify, SoundCloud, HTTP streams (SSRF-guarded), SponsorBlock, and LRCLIB synced lyrics.
-- **Operator tooling** — Multi-tenant API keys (`[[tenants]]`), admin hot-reload (`POST /v4/config/reload`), Prometheus `/metrics`, `cinder doctor`, and `cinder bench`.
+* Support for [DAVE](https://daveprotocol.com) E2EE via `davey`
+* Native Symphonia + Rubato + `libopus` audio pipeline with Opus passthrough
+* Low CPU and memory footprint
+* Built-in YouTube InnerTube (search, videos, playlists, Radio mix) without `yt-dlp`
+* Built-in JioSaavn, Deezer, Spotify, SoundCloud, and HTTP sources
+* SponsorBlock segment API helper and LRCLIB synced lyrics endpoint
+* Volume, 15-band equalizer, stereo-linked limiter, and built-in filter presets
+* Seeking and Lavalink v4 event system (`TrackStart`, `TrackEnd`, `TrackException`, `TrackStuck`, `WebSocketClosed`)
+* Lavalink v4 REST API, WebSocket, session resuming, and binary track codec (v1/v2/v3)
+* Multi-tenant API keys (`[[tenants]]`) and live config reload (`POST /v4/config/reload`)
+* HTTP SSRF protection (`allow_private_http = false` by default)
+* Prometheus metrics (`/metrics`)
+* Docker image and `cinder doctor` diagnostics
 
-## Quick start
+## Requirements
 
-### Requirements
+* Rust toolchain (edition 2021) to build from source.
+* `pkg-config` and `libopus` development headers (`libopus-dev` on Debian/Ubuntu) at build time.
+* `libopus0` and `ca-certificates` at runtime.
 
-- **Build:** Rust toolchain (edition 2021), `pkg-config`, and `libopus` development headers (`libopus-dev` on Debian/Ubuntu).
-- **Runtime:** `libopus0` and `ca-certificates` (`ffmpeg` is optional).
+> [!NOTE]
+> `yt-dlp` is **not** required. YouTube search, playback, playlists, and Radio mix use the built-in InnerTube client.
+
+> [!NOTE]
+> `ffmpeg` is optional at runtime and only needed if you want `cinder doctor` to report it present or use legacy fallback paths.
+
+## Installation
 
 ### From source
 
-```bash
+```shell
 git clone https://github.com/titanxdevz/cinder.git
 cd cinder
 cp cinder.example.toml cinder.toml
 cargo build --locked --release
-
-./target/release/cinder doctor
 ./target/release/cinder serve --config cinder.toml
 ```
 
-### Docker
+### Using Docker
 
-```bash
+```shell
 docker build -t cinder:local .
 docker run --rm -p 2333:2333 \
   -e CINDER_PASSWORD="change-me" \
@@ -60,113 +91,93 @@ Commands:
   version               Print version information
 ```
 
+## Client Compatibility
+
+Cinder implements the Lavalink v4.0.8 REST and WebSocket protocol. Tested live with `lavalink-client` on Flixo Canary; other v4 clients are expected to work on standard endpoints.
+
+| Client | Language | Lavalink v4 | Status |
+| :--- | :--- | :--- | :--- |
+| [lavalink-client](https://github.com/Tomato6966/lavalink-client) | TypeScript | Yes | Tested live |
+| [Shoukaku](https://github.com/Deivu/Shoukaku) | TypeScript | Yes | Best-effort |
+| [Kazagumo](https://github.com/Takiyo0/Kazagumo) | TypeScript | Yes | Best-effort |
+| [Riffy](https://github.com/riffy-team/riffy) | TypeScript | Yes | Best-effort |
+| [Wavelink](https://github.com/PythonistaGuild/Wavelink) | Python | Yes | Best-effort |
+| [Pomice](https://github.com/cloudwithax/pomice) | Python | Yes | Best-effort |
+| [Lavalink.py](https://github.com/devoxin/lavalink.py) | Python | Yes | Best-effort |
+| [DisGoLink](https://github.com/disgoorg/disgolink) | Go | Yes | Best-effort |
+| [lavalink-rs](https://gitlab.com/vicky5124/lavalink-rs) | Rust | Yes | Best-effort |
+
 ## Sources
 
-| Source | Search prefix | URL support | Notes |
+| Source | Prefix | URL support | Notes |
 | :--- | :--- | :--- | :--- |
-| YouTube / Music | `ytsearch:`, `ytmsearch:` | `youtube.com`, `youtu.be`, `list=` | Built-in InnerTube client + Radio mix (`next`) |
-| JioSaavn | `jssearch:` | `jiosaavn.com`, `saavn.com` | Public JSON API, no key required |
-| Deezer | `dzsearch:` | `deezer.com` (track/album/playlist) | Public API with ISRC, no key required |
-| Spotify | `spsearch:` | `open.spotify.com`, `spotify:` URIs | Client credentials optional; oEmbed fallback |
+| YouTube / Music | `ytsearch:`, `ytmsearch:` | `youtube.com`, `youtu.be`, `list=` | Built-in InnerTube + Radio mix |
+| JioSaavn | `jssearch:` | `jiosaavn.com`, `saavn.com` | Public JSON API, no key |
+| Deezer | `dzsearch:` | `deezer.com` | Public API with ISRC, no key |
+| Spotify | `spsearch:` | `open.spotify.com`, `spotify:` | Optional client credentials; oEmbed fallback |
 | SoundCloud | `scsearch:` | `soundcloud.com` | Public oEmbed resolution |
-| Direct HTTP | — | `http://`, `https://` | SSRF-guarded (`allow_private_http = false`) |
-| Lyrics | — | `GET /v4/lyrics?track=...&artist=...` | LRCLIB plain & synced LRC lines |
+| HTTP | — | `http://`, `https://` | SSRF-guarded by default |
+| Lyrics | — | `GET /v4/lyrics?track=...&artist=...` | LRCLIB plain and synced LRC |
 
 ## Configuration
 
-All options live in `cinder.toml` (see [`cinder.example.toml`](cinder.example.toml)). Environment variables override file values:
+See [`cinder.example.toml`](cinder.example.toml) for all options. Environment variables override file values:
 
-- `CINDER_HOST` — bind address (default `0.0.0.0`)
-- `CINDER_PORT` — listen port (default `2333`)
-- `CINDER_PASSWORD` — admin password (must be non-empty)
-- `CINDER_ALLOW_PRIVATE_HTTP=1` — disable the HTTP SSRF guard (local dev only)
+* `CINDER_HOST` — bind address (default `0.0.0.0`)
+* `CINDER_PORT` — listen port (default `2333`)
+* `CINDER_PASSWORD` — admin password (required, non-empty)
+* `CINDER_ALLOW_PRIVATE_HTTP=1` — disable the HTTP SSRF guard (local testing only)
 
-Multi-tenant keys can be declared under `[[tenants]]` with per-key `max_players` and `allowed_sources`. Reload changes live without restarting via `POST /v4/config/reload` (admin key required).
+Reload configuration without restarting using `POST /v4/config/reload` with the admin password.
 
-## API overview
+## Hardware Support
 
-| Method | Path | Auth | Purpose |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/version` | Public | Server version (`4.0.8`) |
-| `GET` | `/v4/health` | Public | Liveness check & uptime |
-| `GET` | `/metrics` | Public* | Prometheus metrics (`server.metrics_enabled`) |
-| `GET` | `/v4/websocket` | Required | Lavalink v4 WebSocket (`User-Id`, optional `Session-Id`) |
-| `GET` | `/v4/info` | Required | Source managers, filters, and runtime info |
-| `GET` | `/v4/stats` | Required | Players, CPU, memory, uptime, frame stats |
-| `GET` | `/v4/loadtracks?identifier=...` | Required | Resolve tracks, playlists, or searches |
-| `GET` | `/v4/decodetrack?encodedTrack=...` | Required | Decode a base64 track |
-| `POST` | `/v4/decodetracks` | Required | Batch decode tracks |
-| `GET` | `/v4/presets` | Required | Built-in filter presets |
-| `GET` | `/v4/lyrics?track=...&artist=...` | Required | Plain & synced lyrics (LRCLIB) |
-| `PATCH` | `/v4/sessions/{sessionId}` | Required | Configure resuming & timeout |
-| `GET` | `/v4/sessions/{sessionId}/players` | Required | List active players |
-| `GET` | `/v4/sessions/{sessionId}/players/{guildId}` | Required | Get player state |
-| `PATCH` | `/v4/sessions/{sessionId}/players/{guildId}` | Required | Update track, seek, volume, pause, filters, voice |
-| `DELETE` | `/v4/sessions/{sessionId}/players/{guildId}` | Required | Destroy player |
-| `GET` | `/v4/routeplanner/status` | Required | Route planner status |
-| `POST` | `/v4/config/reload` | Admin | Hot-reload `cinder.toml` |
-
-## Project layout
-
-```text
-.
-├── src/
-│   ├── api/            # Axum server, auth middleware, REST routes, WebSocket, /metrics
-│   ├── audio/          # Symphonia/Rubato pipeline, DSP, limiter, Opus encoder, 20 ms pacer
-│   ├── protocol/       # Lavalink v4 REST/WS types, filters, binary track codec
-│   ├── session/        # SessionManager, resuming, serialized player state
-│   ├── sources/        # YouTube InnerTube, JioSaavn, Deezer, Spotify, SoundCloud, HTTP, LRCLIB
-│   ├── voice/          # Voice Gateway v8, UDP discovery, RTP/AEAD crypto, DAVE E2EE worker
-│   ├── bench.rs        # Built-in simulated player benchmark
-│   ├── config.rs       # TOML + env config loader
-│   ├── doctor.rs       # Environment & readiness diagnostics
-│   ├── presets.rs      # Built-in filter presets
-│   └── resilience.rs   # Per-source circuit breakers
-├── examples/           # Synthetic Opus encoder quality benchmark
-├── scripts/            # End-to-end smoke test script
-├── docs/               # Protocol notes, review findings, and playback audits
-├── .github/            # CI, PR format guard, security audit, release workflows & templates
-├── cinder.example.toml
-└── Dockerfile
-```
+| Operating System | Architecture | Status |
+| :--- | :--- | :--- |
+| linux | x86-64 | Officially tested & CI built |
+| linux | aarch64 | Best-effort |
+| macOS | x86-64 / arm64 | Best-effort |
+| Windows | x86-64 | Best-effort (requires `libopus`) |
 
 ## Benchmarks
 
-Run locally with the release binary:
-
-```bash
+```shell
 ./target/release/cinder bench --players 500 --duration-ms 1000
 cargo run --release --example quality_bench -- --seconds 3 --concurrency 1,10,25,50 --burst-frames 30
 ```
 
-Measured on Linux x86_64 (`rustc 1.100.1`, stripped thin-LTO):
+Measured on Linux x86-64 (`rustc 1.100.1`, stripped thin-LTO release build):
 
-| Metric | Value |
-| :--- | :--- |
-| Release binary size | `5.42 MB` (5,681,864 bytes) |
-| Idle RSS (before spawn) | `5.04 MB` |
-| RSS @ 500 simulated player actors | `7.82 MB` (`5.70 KB` delta / player) |
-| Spawn time (500 actors) | `1.70 ms` |
-| 20 ms frame jitter (25,000 ticks) | avg `350.4 us` · p50 `253 us` · p95 `1036 us` · p99 `1339 us` |
+* **Binary size:** `5.42 MB` (5,681,864 bytes)
+* **Idle RSS:** `5.04 MB`
+* **RSS @ 500 simulated player actors:** `7.82 MB` (`5.70 KB` delta / player)
+* **Spawn time (500 actors):** `1.70 ms`
+* **20 ms frame jitter (25,000 ticks):** avg `350.4 us` · p50 `253 us` · p95 `1036 us` · p99 `1339 us`
 
-*This measures simulated player-actor scheduling overhead, not live multi-guild decoding or listener-side network jitter. See [`docs/audits/PLAYER_QUALITY_RELEASE.md`](docs/audits/PLAYER_QUALITY_RELEASE.md) for the full verification notes and current limitations.*
+> [!NOTE]
+> `cinder bench` measures simulated player-actor scheduling overhead, not live multi-guild decoding or listener-side network jitter. See [`docs/audits/PLAYER_QUALITY_RELEASE.md`](docs/audits/PLAYER_QUALITY_RELEASE.md) for details.
 
-## Testing
+## Changelog
 
-```bash
-cargo test --locked
-./scripts/smoke-test.sh
+Please see [here](CHANGELOG.md).
+
+## Versioning policy
+
+Cinder follows [Semantic Versioning](https://semver.org/):
+
+```text
+MAJOR  breaking API or config changes
+MINOR  backwards-compatible features
+PATCH  bug fixes
 ```
 
-## Documentation
+The implemented Lavalink wire version is reported via `GET /version` (`4.0.8`).
 
-- [Release verification & known limits](docs/audits/PLAYER_QUALITY_RELEASE.md)
-- [Player quality audit](docs/audits/PLAYER_QUALITY_AUDIT.md)
-- [Lavalink playback audit](docs/audits/LAVALINK_PLAYBACK_AUDIT.md)
-- [Voice recovery plan](docs/audits/VOICE_RECOVERY_PLAN.md)
-- [Lavalink v4 spec notes](docs/SPEC_NOTES.md)
-- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+## Contributing & Security
+
+* Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. PRs must follow Conventional Commits and the PR template.
+* Report security issues privately via [GitHub Security Advisories](https://github.com/titanxdevz/cinder/security/advisories/new) — see [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE)
+MIT — see [LICENSE](LICENSE).
