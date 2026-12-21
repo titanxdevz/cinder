@@ -133,26 +133,34 @@ impl<'de> Deserialize<'de> for LoadResult {
         let raw = RawLoadResult::deserialize(deserializer)?;
         match raw.load_type.as_str() {
             "track" => {
-                let data = raw.data.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                let data = raw
+                    .data
+                    .ok_or_else(|| serde::de::Error::missing_field("data"))?;
                 serde_json::from_value(data)
                     .map(LoadResult::Track)
                     .map_err(serde::de::Error::custom)
             }
             "playlist" => {
-                let data = raw.data.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                let data = raw
+                    .data
+                    .ok_or_else(|| serde::de::Error::missing_field("data"))?;
                 serde_json::from_value(data)
                     .map(LoadResult::Playlist)
                     .map_err(serde::de::Error::custom)
             }
             "search" => {
-                let data = raw.data.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                let data = raw
+                    .data
+                    .ok_or_else(|| serde::de::Error::missing_field("data"))?;
                 serde_json::from_value(data)
                     .map(LoadResult::Search)
                     .map_err(serde::de::Error::custom)
             }
             "empty" => Ok(LoadResult::Empty),
             "error" => {
-                let data = raw.data.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                let data = raw
+                    .data
+                    .ok_or_else(|| serde::de::Error::missing_field("data"))?;
                 serde_json::from_value(data)
                     .map(LoadResult::Error)
                     .map_err(serde::de::Error::custom)
@@ -469,7 +477,10 @@ mod tests {
     #[test]
     fn load_result_variants_match_lavalink_v4_schema() {
         let empty = serde_json::to_value(LoadResult::Empty).unwrap();
-        assert_eq!(empty, serde_json::json!({ "loadType": "empty", "data": {} }));
+        assert_eq!(
+            empty,
+            serde_json::json!({ "loadType": "empty", "data": {} })
+        );
 
         let empty_roundtrip: LoadResult = serde_json::from_value(empty).unwrap();
         assert_eq!(empty_roundtrip, LoadResult::Empty);

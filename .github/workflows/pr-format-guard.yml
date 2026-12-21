@@ -1,0 +1,93 @@
+name: PR Format Guard
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  validate-and-autoclose:
+    runs-on: ubuntu-latest
+    # Skip automated dependency PRs from Dependabot.
+    if: github.actor != 'dependabot[bot]'
+    steps:
+      - name: Validate PR title and template
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const title = (pr.title || "").trim();
+            const body = (pr.body || "").trim();
+            const errors = [];
+
+            // 1. Conventional Commit title check
+            const titleRegex = /^(feat|fix|perf|refactor|docs|test|chore|ci|build|revert)(\([a-z0-9._-]+\))?!?: .{5,}$/i;
+            if (!titleRegex.test(title)) {
+              errors.push(
+                "**Invalid PR title.** Use Conventional Commits format: `type(scope): short summary` (at least 5 characters after `:`). Allowed types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `ci`, `build`, `revert`."
+              );
+            }
+
+            // 2. Required template sections
+            const requiredSections = [
+              "## Summary",
+              "## Type of change",
+              "## Testing",
+              "## Checklist"
+            ];
+            for (const section of requiredSections) {
+              if (!body.includes(section)) {
+                errors.push(`Missing required section: \`${section}\``);
+              }
+            }
+
+            // 3. Ensure Summary is not empty / placeholder only
+            const summaryMatch = body.match(/## Summary\s*([\s\S]*?)(\n## |$)/);
+            if (summaryMatch) {
+              const cleaned = summaryMatch[1]
+                .replace(/<!--[\s\S]*?-->/g, "")
+                .trim();
+              if (cleaned.length < 10) {
+                errors.push("`## Summary` must include a real description (at least 10 characters).");
+              }
+            }
+
+            // 4. Require at least one checked box in Type of change
+            const typeMatch = body.match(/## Type of change\s*([\s\S]*?)(\n## |$)/);
+            if (typeMatch && !/-\s*\[[xX]\]/.test(typeMatch[1])) {
+              errors.push("Check at least one box under `## Type of change`.");
+            }
+
+            if (errors.length === 0) {
+              core.info("PR matches required format.");
+              return;
+            }
+
+            const commentBody = [
+              `Hi @${pr.user.login}, this PR was **automatically closed** because it does not follow the required repository format:`,
+              "",
+              ...errors.map((e) => `- ${e}`),
+              "",
+              "Please update the title/body using [`.github/PULL_REQUEST_TEMPLATE.md`](https://github.com/titanxdevz/cinder/blob/main/.github/PULL_REQUEST_TEMPLATE.md) and feel free to reopen it (or open a new PR)."
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body: commentBody
+            });
+
+            if (pr.state === "open") {
+              await github.rest.pulls.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                state: "closed"
+              });
+            }
+
+            core.setFailed(`PR #${pr.number} closed due to format errors:\n${errors.join("\n")}`);

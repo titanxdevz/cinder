@@ -179,7 +179,10 @@ pub fn map_track(item: &Value) -> Option<TrackInfo> {
         .unwrap_or("Unknown Artist")
         .to_string();
     let duration_secs = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-    let uri = item.get("link").and_then(Value::as_str).map(ToOwned::to_owned);
+    let uri = item
+        .get("link")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let artwork_url = item
         .get("album")
         .and_then(|a| a.get("cover_xl").or_else(|| a.get("cover_big")))

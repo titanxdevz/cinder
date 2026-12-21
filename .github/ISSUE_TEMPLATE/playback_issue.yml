@@ -1,0 +1,48 @@
+name: Playback / Voice issue
+description: Report Discord VC connection, DAVE E2EE, audio quality, or source resolution issues.
+title: "fix(voice): "
+labels: ["bug", "audio"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Discord Voice Gateway / Close code (e.g. 4017)
+        - DAVE E2EE handshake / transition
+        - Audio quality / stuttering / pacing
+        - YouTube InnerTube / Radio autoplay
+        - JioSaavn / Deezer / Spotify / SoundCloud
+        - Lyrics / SponsorBlock / Filters
+    validations:
+      required: true
+  - type: input
+    id: identifier
+    attributes:
+      label: Track URL or identifier
+      description: What failed to play or resolve (e.g. ytsearch:..., URL).
+      placeholder: https://www.youtube.com/watch?v=...
+    validations:
+      required: false
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `cinder doctor`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`RUST_LOG=cinder=debug`)
+      description: Remove bot tokens, voice tokens, and passwords before pasting.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Bot library & version
+      placeholder: e.g. lavalink-client, shoukaku, wavelink, riffy
+    validations:
+      required: true

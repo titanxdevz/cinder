@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system audio dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopus-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          cp target/release/cinder dist/
+          cp cinder.example.toml README.md LICENSE dist/
+          tar -czf "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist .
+          sha256sum "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            cinder-${{ github.ref_name }}-linux-x86_64.tar.gz
+            cinder-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256

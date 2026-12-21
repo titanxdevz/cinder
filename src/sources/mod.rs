@@ -8,7 +8,9 @@ pub mod spotify;
 pub mod youtube;
 
 use crate::config::Config;
-use crate::protocol::{encode_track, LoadResult, PlaylistData, PlaylistInfo, Severity, Track, TrackInfo};
+use crate::protocol::{
+    encode_track, LoadResult, PlaylistData, PlaylistInfo, Severity, Track, TrackInfo,
+};
 use tracing::{debug, warn};
 
 /// Classified form of a Lavalink track-loading identifier.
@@ -192,7 +194,11 @@ pub(crate) fn load_error(
     LoadResult::error(message, severity, cause)
 }
 
-pub(crate) fn playlist_result(name: impl Into<String>, selected_track: i32, tracks: Vec<Track>) -> LoadResult {
+pub(crate) fn playlist_result(
+    name: impl Into<String>,
+    selected_track: i32,
+    tracks: Vec<Track>,
+) -> LoadResult {
     LoadResult::Playlist(PlaylistData {
         info: PlaylistInfo {
             name: name.into(),
@@ -303,7 +309,8 @@ pub(crate) fn is_host_or_sub(host: &str, domain: &str) -> bool {
     }
     let split = h.len() - d.len();
     h.get(split - 1) == Some(&b'.')
-        && h.get(split..).is_some_and(|tail| tail.eq_ignore_ascii_case(d))
+        && h.get(split..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(d))
 }
 
 pub(crate) fn is_youtube_host(host: &str) -> bool {
@@ -330,9 +337,7 @@ pub(crate) fn spotify_uri_to_url(s: &str) -> Option<String> {
         return None;
     }
     match kind.as_str() {
-        "track" | "playlist" | "album" => {
-            Some(format!("https://open.spotify.com/{kind}/{id}"))
-        }
+        "track" | "playlist" | "album" => Some(format!("https://open.spotify.com/{kind}/{id}")),
         _ => None,
     }
 }
@@ -438,11 +443,15 @@ mod tests {
         );
         assert_eq!(
             classify_identifier("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
-            IdentifierKind::SpotifyUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into())
+            IdentifierKind::SpotifyUrl(
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into()
+            )
         );
         assert_eq!(
             classify_identifier("spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
-            IdentifierKind::SpotifyUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into())
+            IdentifierKind::SpotifyUrl(
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into()
+            )
         );
         assert_eq!(
             classify_identifier("https://cdn.example.com/audio/song.mp3"),
@@ -465,9 +474,18 @@ mod tests {
 
     #[test]
     fn extract_host_variants() {
-        assert_eq!(extract_host("https://www.youtube.com/watch?v=1"), Some("www.youtube.com"));
-        assert_eq!(extract_host("http://stream.test:8080/live"), Some("stream.test"));
-        assert_eq!(extract_host("https://user:pass@open.spotify.com/track/1"), Some("open.spotify.com"));
+        assert_eq!(
+            extract_host("https://www.youtube.com/watch?v=1"),
+            Some("www.youtube.com")
+        );
+        assert_eq!(
+            extract_host("http://stream.test:8080/live"),
+            Some("stream.test")
+        );
+        assert_eq!(
+            extract_host("https://user:pass@open.spotify.com/track/1"),
+            Some("open.spotify.com")
+        );
         assert_eq!(extract_host("https://example.com"), Some("example.com"));
         assert_eq!(extract_host("ftp://example.com/file"), None);
     }
@@ -509,10 +527,7 @@ mod tests {
             let _ = is_host_or_sub(input, "youtube.com");
             let _ = is_host_or_sub(input, "soundcloud.com");
         }
-        assert_eq!(
-            strip_prefix_ignore_ascii_case("🎵music", "ytsearch:"),
-            None
-        );
+        assert_eq!(strip_prefix_ignore_ascii_case("🎵music", "ytsearch:"), None);
         assert!(!is_host_or_sub("🎵a.youtube.com", "notyoutube.com"));
         assert!(is_host_or_sub("🎵.youtube.com", "youtube.com"));
     }

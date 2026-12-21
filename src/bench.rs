@@ -54,7 +54,11 @@ fn format_binary_size() -> String {
     match std::env::current_exe().and_then(std::fs::metadata) {
         Ok(meta) => {
             let bytes = meta.len();
-            format!("{:.2} MB ({} bytes)", bytes as f64 / (1024.0 * 1024.0), bytes)
+            format!(
+                "{:.2} MB ({} bytes)",
+                bytes as f64 / (1024.0 * 1024.0),
+                bytes
+            )
         }
         Err(_) => "unavailable".to_string(),
     }
@@ -195,11 +199,20 @@ pub async fn run(players: usize, duration_ms: u64) -> Result<()> {
     println!("| {:<23} | {:>26} /pl |", "Ticks sampled", ticks_per_player);
     println!("| {:<23} | {:>30} |", "Total frame ticks", total_ticks);
     println!("| {:<23} | {:>27.2} ms |", "Spawn time", spawn_ms);
-    println!("| {:<23} | {:>27.2} MB |", "RSS before spawn", rss_before_mb);
+    println!(
+        "| {:<23} | {:>27.2} MB |",
+        "RSS before spawn", rss_before_mb
+    );
     println!("| {:<23} | {:>27.2} MB |", "RSS after spawn", rss_after_mb);
     println!("| {:<23} | {:>27.2} MB |", "RSS delta", rss_delta_mb);
-    println!("| {:<23} | {:>27.2} KB |", "RSS delta / player", kb_per_player);
-    println!("| {:<23} | {:>27.2} KB |", "RSS total / player", total_kb_per_player);
+    println!(
+        "| {:<23} | {:>27.2} KB |",
+        "RSS delta / player", kb_per_player
+    );
+    println!(
+        "| {:<23} | {:>27.2} KB |",
+        "RSS total / player", total_kb_per_player
+    );
     println!("| {:<23} | {:>27.1} us |", "Jitter avg (20 ms)", avg_us);
     println!("| {:<23} | {:>27} us |", "Jitter p50", p50_us);
     println!("| {:<23} | {:>27} us |", "Jitter p95", p95_us);

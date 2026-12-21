@@ -23,10 +23,7 @@ fn error_response(status: StatusCode, path: &str, message: &str) -> Response {
     let body = ErrorResponse {
         timestamp,
         status: status.as_u16(),
-        error: status
-            .canonical_reason()
-            .unwrap_or("Error")
-            .to_string(),
+        error: status.canonical_reason().unwrap_or("Error").to_string(),
         trace: None,
         message: message.to_string(),
         path: path.to_string(),

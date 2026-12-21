@@ -24,7 +24,11 @@ pub async fn load_jiosaavn(client: &reqwest::Client, identifier: &str) -> LoadRe
     }
 
     // Fallback: search by URL token / slug
-    let slug = trimmed.trim_end_matches('/').rsplit('/').next().unwrap_or(trimmed);
+    let slug = trimmed
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed);
     if slug.is_empty() {
         return LoadResult::empty();
     }
@@ -181,7 +185,11 @@ pub fn map_song(item: &Value) -> Option<TrackInfo> {
                 .join(", ")
         })
         .filter(|s| !s.is_empty())
-        .or_else(|| item.get("subtitle").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            item.get("subtitle")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| "Unknown Artist".to_string());
     let duration_secs: u64 = item
         .get("more_info")

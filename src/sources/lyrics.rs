@@ -36,7 +36,10 @@ pub async fn fetch_lyrics(
     );
     let resp = client
         .get(&url)
-        .header("User-Agent", "cinder/0.2 (https://github.com/titanxdevz/cinder)")
+        .header(
+            "User-Agent",
+            "cinder/0.2 (https://github.com/titanxdevz/cinder)",
+        )
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -54,7 +57,10 @@ pub fn parse_lrclib_response(json: &Value) -> Option<LyricsResult> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
-    let synced = json.get("syncedLyrics").and_then(Value::as_str).unwrap_or("");
+    let synced = json
+        .get("syncedLyrics")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let lines = parse_lrc(synced);
 
     if plain.is_none() && lines.is_empty() {
@@ -99,7 +105,10 @@ fn parse_lrc_timestamp(ts: &str) -> Option<u64> {
     if !secs.is_finite() || secs < 0.0 {
         return None;
     }
-    Some(mins.saturating_mul(60_000).saturating_add((secs * 1000.0).round() as u64))
+    Some(
+        mins.saturating_mul(60_000)
+            .saturating_add((secs * 1000.0).round() as u64),
+    )
 }
 
 #[cfg(test)]

@@ -44,11 +44,7 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                || is_ula
-                || is_link_local
+            v6.is_loopback() || v6.is_multicast() || v6.is_unspecified() || is_ula || is_link_local
         }
     }
 }
@@ -95,7 +91,11 @@ pub(crate) async fn check_ssrf_target(url: &str) -> Result<(), LoadResult> {
     }
 
     let Some(raw_host) = extract_host(url) else {
-        return Err(load_error("Invalid URL host", Severity::Common, "InvalidUrl"));
+        return Err(load_error(
+            "Invalid URL host",
+            Severity::Common,
+            "InvalidUrl",
+        ));
     };
     let host = raw_host.trim_start_matches('[').trim_end_matches(']');
 
@@ -117,7 +117,10 @@ pub(crate) async fn check_ssrf_target(url: &str) -> Result<(), LoadResult> {
             for addr in addrs {
                 if is_forbidden_ip(addr.ip()) {
                     return Err(load_error(
-                        format!("Refusing to fetch host '{host}' resolving to forbidden IP ({})", addr.ip()),
+                        format!(
+                            "Refusing to fetch host '{host}' resolving to forbidden IP ({})",
+                            addr.ip()
+                        ),
                         Severity::Common,
                         "ForbiddenHost",
                     ));
@@ -175,9 +178,7 @@ pub async fn load_url(client: &reqwest::Client, url: &str) -> LoadResult {
                 let ct_lower = ct.to_ascii_lowercase();
                 debug!(url = %url, content_type = %ct_lower, status = %resp.status(), "HTTP HEAD ok");
 
-                if resp.status().is_success()
-                    && !is_likely_media_content_type(&ct_lower)
-                {
+                if resp.status().is_success() && !is_likely_media_content_type(&ct_lower) {
                     return load_error(
                         format!("URL does not appear to be a playable media resource (Content-Type: {ct})"),
                         Severity::Common,
@@ -297,10 +298,7 @@ pub(crate) fn parse_content_disposition_filename(header: &str) -> Option<String>
             .or_else(|| trimmed.strip_prefix("FILENAME*="))
         {
             let value = rest.trim().trim_matches('"');
-            let encoded = value
-                .split_once("''")
-                .map(|(_, v)| v)
-                .unwrap_or(value);
+            let encoded = value.split_once("''").map(|(_, v)| v).unwrap_or(value);
             let decoded = url_decode_component(encoded);
             let name = decoded.trim();
             if !name.is_empty() {
@@ -336,7 +334,10 @@ mod tests {
             Some("My Track.mp3".into())
         );
         assert_eq!(extract_basename("https://example.com/"), None);
-        assert_eq!(extract_basename("http://radio.example.com:8000/stream"), Some("stream".into()));
+        assert_eq!(
+            extract_basename("http://radio.example.com:8000/stream"),
+            Some("stream".into())
+        );
     }
 
     #[test]
@@ -358,7 +359,9 @@ mod tests {
     fn media_content_type_detection() {
         assert!(is_likely_media_content_type("audio/mpeg; charset=binary"));
         assert!(is_likely_media_content_type("video/mp4"));
-        assert!(is_likely_media_content_type("application/vnd.apple.mpegurl"));
+        assert!(is_likely_media_content_type(
+            "application/vnd.apple.mpegurl"
+        ));
         assert!(is_likely_media_content_type("application/octet-stream"));
         assert!(!is_likely_media_content_type("text/html; charset=utf-8"));
     }

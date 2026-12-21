@@ -1,0 +1,32 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for accidental secrets or temp files
+        run: |
+          if [ -f .temp-pass ] || [ -f cinder.toml ]; then
+            echo "Forbidden local config/secret file tracked in git!"
+            exit 1
+          fi
+          ! grep -rnE "cinder-test-|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_" src/ examples/ docs/ README.md
+
+      - name: RustSec cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true

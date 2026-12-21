@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::protocol::{LoadResult, Severity, Track, TrackInfo};
-use crate::sources::{extract_path, load_error, playlist_result, try_build_track, url_encode, youtube};
+use crate::sources::{
+    extract_path, load_error, playlist_result, try_build_track, url_encode, youtube,
+};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Deserialize;
@@ -179,7 +181,11 @@ pub async fn search(client: &reqwest::Client, cfg: &Config, query: &str) -> Load
             return if cfg.sources.youtube {
                 youtube::search(client, cfg, query, false).await
             } else {
-                load_error(format!("Spotify search failed: {err}"), Severity::Common, "SpotifyNetworkError")
+                load_error(
+                    format!("Spotify search failed: {err}"),
+                    Severity::Common,
+                    "SpotifyNetworkError",
+                )
             };
         }
     };
@@ -468,14 +474,18 @@ async fn load_oembed_fallback(
     let Ok(data) = resp.json::<SpotifyOEmbed>().await else {
         return LoadResult::empty();
     };
-    let Some(title) = data.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else {
+    let Some(title) = data
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
         return LoadResult::empty();
     };
 
     let id = match resource {
-        SpotifyResource::Track(id)
-        | SpotifyResource::Playlist(id)
-        | SpotifyResource::Album(id) => id.clone(),
+        SpotifyResource::Track(id) | SpotifyResource::Playlist(id) | SpotifyResource::Album(id) => {
+            id.clone()
+        }
     };
 
     let info = TrackInfo {
@@ -536,16 +546,13 @@ fn spotify_track_to_info(track: SpotifyTrack, fallback_artwork: Option<String>) 
             .join(", ")
     };
 
-    let uri = track
-        .external_urls
-        .and_then(|u| u.spotify)
-        .or_else(|| {
-            if id.is_empty() {
-                None
-            } else {
-                Some(format!("https://open.spotify.com/track/{id}"))
-            }
-        });
+    let uri = track.external_urls.and_then(|u| u.spotify).or_else(|| {
+        if id.is_empty() {
+            None
+        } else {
+            Some(format!("https://open.spotify.com/track/{id}"))
+        }
+    });
 
     let artwork_url = track
         .album
@@ -614,6 +621,9 @@ mod tests {
         assert_eq!(info.author, "Rick Astley");
         assert_eq!(info.length, 213573);
         assert_eq!(info.isrc.as_deref(), Some("GBARL9300135"));
-        assert_eq!(info.artwork_url.as_deref(), Some("https://i.scdn.co/image/abc"));
+        assert_eq!(
+            info.artwork_url.as_deref(),
+            Some("https://i.scdn.co/image/abc")
+        );
     }
 }

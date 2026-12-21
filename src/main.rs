@@ -4,7 +4,11 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "cinder", version, about = "Fast, low-memory Lavalink v4-compatible audio server in Rust.")]
+#[command(
+    name = "cinder",
+    version,
+    about = "Fast, low-memory Lavalink v4-compatible audio server in Rust."
+)]
 struct Cli {
     /// Path to cinder.toml configuration file
     #[arg(short, long, global = true)]
@@ -37,7 +41,8 @@ enum Commands {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("cinder=info,warn")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("cinder=info,warn")),
         )
         .with_target(false)
         .init();

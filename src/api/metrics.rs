@@ -82,31 +82,52 @@ impl SystemMonitor {
         let uptime_secs = self.started_at.elapsed().as_secs_f64();
 
         let mut out = String::with_capacity(768);
-        let _ = writeln!(out, "# HELP cinder_players_total Total number of active player actors.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_players_total Total number of active player actors."
+        );
         let _ = writeln!(out, "# TYPE cinder_players_total gauge");
         let _ = writeln!(out, "cinder_players_total {}", players);
 
-        let _ = writeln!(out, "# HELP cinder_playing_players_total Total number of currently playing players.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_playing_players_total Total number of currently playing players."
+        );
         let _ = writeln!(out, "# TYPE cinder_playing_players_total gauge");
         let _ = writeln!(out, "cinder_playing_players_total {}", playing_players);
 
-        let _ = writeln!(out, "# HELP cinder_sessions_total Total number of active sessions.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_sessions_total Total number of active sessions."
+        );
         let _ = writeln!(out, "# TYPE cinder_sessions_total gauge");
         let _ = writeln!(out, "cinder_sessions_total {}", sessions);
 
-        let _ = writeln!(out, "# HELP cinder_uptime_seconds Server uptime in seconds.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_uptime_seconds Server uptime in seconds."
+        );
         let _ = writeln!(out, "# TYPE cinder_uptime_seconds gauge");
         let _ = writeln!(out, "cinder_uptime_seconds {:.3}", uptime_secs);
 
-        let _ = writeln!(out, "# HELP cinder_memory_used_bytes Host memory used in bytes.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_memory_used_bytes Host memory used in bytes."
+        );
         let _ = writeln!(out, "# TYPE cinder_memory_used_bytes gauge");
         let _ = writeln!(out, "cinder_memory_used_bytes {}", used_mem);
 
-        let _ = writeln!(out, "# HELP cinder_memory_total_bytes Host total memory in bytes.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_memory_total_bytes Host total memory in bytes."
+        );
         let _ = writeln!(out, "# TYPE cinder_memory_total_bytes gauge");
         let _ = writeln!(out, "cinder_memory_total_bytes {}", total_mem);
 
-        let _ = writeln!(out, "# HELP cinder_cpu_usage_percent Global CPU usage percentage.");
+        let _ = writeln!(
+            out,
+            "# HELP cinder_cpu_usage_percent Global CPU usage percentage."
+        );
         let _ = writeln!(out, "# TYPE cinder_cpu_usage_percent gauge");
         let _ = writeln!(out, "cinder_cpu_usage_percent {:.2}", cpu_pct);
 

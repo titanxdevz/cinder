@@ -4,8 +4,7 @@ use std::time::Duration;
 use tracing::debug;
 
 const SPONSORBLOCK_TIMEOUT: Duration = Duration::from_secs(4);
-const SPONSORBLOCK_CATEGORIES: &str =
-    r#"["sponsor","intro","outro","selfpromo","interaction"]"#;
+const SPONSORBLOCK_CATEGORIES: &str = r#"["sponsor","intro","outro","selfpromo","interaction"]"#;
 
 /// A skippable segment returned by the SponsorBlock API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,12 +40,7 @@ pub async fn fetch_skip_segments(client: &reqwest::Client, video_id: &str) -> Ve
         url_encode(SPONSORBLOCK_CATEGORIES),
     );
 
-    let resp = match client
-        .get(&url)
-        .timeout(SPONSORBLOCK_TIMEOUT)
-        .send()
-        .await
-    {
+    let resp = match client.get(&url).timeout(SPONSORBLOCK_TIMEOUT).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             debug!(video_id = %id, status = %r.status(), "SponsorBlock returned non-success");

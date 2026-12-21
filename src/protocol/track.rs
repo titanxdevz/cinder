@@ -58,7 +58,10 @@ pub fn encode_track(info: &TrackInfo) -> Result<String, TrackCodecError> {
 
 /// Encode a `TrackInfo` into a base64 Lavalink binary track string using the given version (1, 2, or 3).
 pub fn encode_track_with_version(info: &TrackInfo, version: u8) -> Result<String, TrackCodecError> {
-    if !matches!(version, TRACK_INFO_VERSION_V1 | TRACK_INFO_VERSION_V2 | TRACK_INFO_VERSION_V3) {
+    if !matches!(
+        version,
+        TRACK_INFO_VERSION_V1 | TRACK_INFO_VERSION_V2 | TRACK_INFO_VERSION_V3
+    ) {
         return Err(TrackCodecError::UnsupportedVersion(version));
     }
 
@@ -129,7 +132,10 @@ pub fn decode_track_full(encoded: &str) -> Result<DecodedTrack, TrackCodecError>
         TRACK_INFO_VERSION_V1
     };
 
-    if !matches!(version, TRACK_INFO_VERSION_V1 | TRACK_INFO_VERSION_V2 | TRACK_INFO_VERSION_V3) {
+    if !matches!(
+        version,
+        TRACK_INFO_VERSION_V1 | TRACK_INFO_VERSION_V2 | TRACK_INFO_VERSION_V3
+    ) {
         return Err(TrackCodecError::UnsupportedVersion(version));
     }
 
@@ -304,9 +310,8 @@ pub fn read_modified_utf8(cursor: &mut Cursor<&[u8]>) -> Result<String, TrackCod
             if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
                 return Err(TrackCodecError::InvalidUtf8);
             }
-            let unit = (u16::from(b1 & 0x0F) << 12)
-                | (u16::from(b2 & 0x3F) << 6)
-                | u16::from(b3 & 0x3F);
+            let unit =
+                (u16::from(b1 & 0x0F) << 12) | (u16::from(b2 & 0x3F) << 6) | u16::from(b3 & 0x3F);
             units.push(unit);
             i += 3;
         } else {
@@ -425,7 +430,9 @@ mod tests {
         write_modified_utf8(&mut payload, &info.source_name).unwrap();
         // Simulate HTTP source probeInfo before trailing position
         write_modified_utf8(&mut payload, "mp3").unwrap();
-        payload.write_i64::<BigEndian>(info.position as i64).unwrap();
+        payload
+            .write_i64::<BigEndian>(info.position as i64)
+            .unwrap();
 
         let header = (1u32 << 30) | (payload.len() as u32);
         let mut raw = Vec::with_capacity(4 + payload.len());

@@ -161,8 +161,7 @@ impl VoiceCipher {
             )
             .map_err(|_| CryptoError::EncryptFailed)?;
 
-        let mut packet =
-            Vec::with_capacity(RTP_HEADER_SIZE + ciphertext.len() + NONCE_SUFFIX_SIZE);
+        let mut packet = Vec::with_capacity(RTP_HEADER_SIZE + ciphertext.len() + NONCE_SUFFIX_SIZE);
         packet.extend_from_slice(&header_bytes);
         packet.extend_from_slice(&ciphertext);
         packet.extend_from_slice(&nonce_val.to_be_bytes());
@@ -200,7 +199,10 @@ impl VoiceCipher {
             .cipher
             .decrypt(
                 XNonce::from_slice(&nonce),
-                Payload { msg: ciphertext, aad },
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
             )
             .map_err(|_| CryptoError::DecryptFailed)?;
 

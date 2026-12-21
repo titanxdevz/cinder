@@ -509,9 +509,9 @@ async fn run_level(
     pool: &Arc<Vec<Vec<i16>>>,
 ) -> Result<LevelReport, Box<dyn std::error::Error>> {
     let frames_total = ((config.seconds * FRAMES_PER_SECOND as f64).round() as u64).max(1);
-    let warmup_frames =
-        (((config.warmup_ms as f64 / 1000.0) * FRAMES_PER_SECOND as f64).round() as u64)
-            .min(frames_total / 2);
+    let warmup_frames = (((config.warmup_ms as f64 / 1000.0) * FRAMES_PER_SECOND as f64).round()
+        as u64)
+        .min(frames_total / 2);
     let paced_frames = frames_total + warmup_frames;
     let sample_stride = paced_frames.div_ceil(MAX_SAMPLES_PER_STREAM).max(1);
     let budget = Duration::from_secs_f64(config.deadline_ms / 1000.0);
@@ -642,7 +642,11 @@ fn print_header(config: &Config, workers: usize) {
     println!("cinder / Opus encoder quality bench");
     println!(
         "  build            : {}{}",
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         if cfg!(debug_assertions) {
             "  !! debug build, numbers are far worse than release"
         } else {

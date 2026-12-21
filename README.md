@@ -1,20 +1,32 @@
 # cinder
 
-Fast, low-memory Lavalink v4-compatible audio server written in Rust.
+<p align="left">
+  <a href="https://github.com/titanxdevz/cinder/actions/workflows/ci.yml"><img src="https://github.com/titanxdevz/cinder/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/titanxdevz/cinder/actions/workflows/security.yml"><img src="https://github.com/titanxdevz/cinder/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
+  <img src="https://img.shields.io/badge/Lavalink%20API-v4.0.8-FF6B1A?style=flat-square" alt="Lavalink API v4.0.8" />
+  <img src="https://img.shields.io/badge/Rust-edition%202021-E8E2D6?style=flat-square&logo=rust&logoColor=FF6B1A&labelColor=161311" alt="Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7CC4B8?style=flat-square&labelColor=161311" alt="MIT License" /></a>
+</p>
+
+Fast, low-memory Lavalink v4-compatible audio server written in Rust — native **Symphonia + Rubato + libopus** audio pipeline, **DAVE E2EE** (`davey`), built-in **YouTube InnerTube**, **JioSaavn**, **Deezer**, **Spotify**, **SoundCloud**, **SponsorBlock**, and **LRCLIB** lyrics with zero `yt-dlp` dependency.
+
+[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Release Verification](PLAYER_QUALITY_RELEASE.md) · [Quality Audit](PLAYER_QUALITY_AUDIT.md)
 
 ## Status & Scope
 
-- Implements the Lavalink v4 REST and WebSocket protocol, binary track codec (v1/v2/v3), session resuming, Prometheus metrics, and player state management.
-- Native audio uses Symphonia for demuxing and decoding, Rubato for rate conversion and libopus for Discord audio. Compatible 20 ms Opus packets can pass through unchanged.
-- Voice networking includes Discord Voice Gateway v8 payloads, UDP IP discovery, RTP header construction, and `aead_xchacha20_poly1305_rtpsize` packet sealing.
-- DAVE E2EE is currently a structured protocol state machine boundary (`src/voice/dave.rs`); full MLS key exchange is not yet wired in.
+- Implements the Lavalink v4 REST and WebSocket protocol, binary track codec (v1/v2/v3), session resuming, multi-tenant auth, hot-reload config, Prometheus metrics, and serialized player state management.
+- Native audio uses **Symphonia** for demuxing/decoding, **Rubato** for rate conversion, and **libopus** for Discord audio (with 20 ms Opus passthrough when eligible, float PCM mix/EQ, stereo-linked limiter, and 20 ms crossfade).
+- Voice networking runs **Discord Voice Gateway v8**, UDP IP discovery, RFC 3550 RTP, `aead_xchacha20_poly1305_rtpsize` transport sealing, and **DAVE E2EE** MLS integration via `davey`.
+- Built-in sources: HTTP (with SSRF guard), YouTube InnerTube (search, video, playlists, Radio mix), JioSaavn, Deezer, Spotify, SoundCloud, SponsorBlock, and LRCLIB synced lyrics.
+- Honest limits and exact test evidence are documented in [PLAYER_QUALITY_RELEASE.md](PLAYER_QUALITY_RELEASE.md).
 
 ## Build & Run
 
-Requires a current Rust toolchain, pkg-config and libopus development headers. Install libopus0 at runtime on Debian.
+Requires a current Rust toolchain, `pkg-config`, and `libopus` development headers (`libopus0` at runtime on Debian/Ubuntu).
 
 ```bash
-cargo build --release
+cargo build --locked --release
+./target/release/cinder doctor
 ./target/release/cinder serve
 ```
 
@@ -25,6 +37,7 @@ cinder [--config <path>] [COMMAND]
 
 Commands:
   serve                         Start the Lavalink v4 server (default)
+  doctor                        Check config, binaries, libopus, DNS, DAVE, and SSRF guard
   bench [-p N] [-d MS]          Run memory, spawn, and 20 ms frame-pacing benchmark
   version                       Print version information
 ```
@@ -55,7 +68,8 @@ http = true
 soundcloud = true
 youtube = true
 spotify = true
-yt_dlp_path = "yt-dlp"
+allow_private_http = false
+sponsorblock = true
 spotify_client_id = ""
 spotify_client_secret = ""
 
