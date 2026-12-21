@@ -6,6 +6,9 @@ A standalone audio sending node compatible with the Lavalink v4 API, written in 
 
 Powered by [Symphonia](https://github.com/pdeljanov/Symphonia), [Rubato](https://github.com/HEnquist/rubato), [libopus](https://opus-codec.org/), and [davey](https://crates.io/crates/davey). Sends Discord voice audio directly without requiring a JVM or `yt-dlp`.
 
+> [!NOTE]
+> Cinder is not trying to claim it replaces Lavalink — it's just an early, personal experiment to build a lighter, faster audio node in Rust. The project has just started, so things may break. If you run into any bugs or errors, please [open an issue](https://github.com/titanxdevz/cinder/issues/new/choose) with logs and I'll fix it.
+
 ## Getting started
 
 * Copy [`cinder.example.toml`](cinder.example.toml) to `cinder.toml` and set a strong `server.password`.
