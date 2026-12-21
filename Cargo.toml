@@ -28,7 +28,7 @@ davey = "0.2.1"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 sysinfo = "0.33"
 symphonia = { version = "0.6.1", features = ["all"] }
-opus = { version = "0.3", default-features = false }
+opus = { version = "0.4", default-features = false }
 rubato = { version = "0.16", default-features = false }
 
 [profile.release]
