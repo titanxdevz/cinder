@@ -1,338 +1,475 @@
+use super::{is_youtube_host, load_error, playlist_result, try_build_track};
 use crate::config::Config;
 use crate::protocol::{LoadResult, Severity, Track, TrackInfo};
-use crate::sources::{load_error, playlist_result, try_build_track};
-use serde::Deserialize;
-use std::io::ErrorKind;
+use reqwest::{Client, Url};
+use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::process::Command;
-use tracing::{debug, warn};
 
-const YTDLP_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_SEARCH_LIMIT: usize = 10;
-
-#[derive(Debug, Deserialize)]
-struct YtDlpEntry {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    uploader: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    duration: Option<f64>,
-    #[serde(default)]
-    is_live: Option<bool>,
-    #[serde(default)]
-    live_status: Option<String>,
-    #[serde(default)]
-    webpage_url: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    thumbnail: Option<String>,
-    #[serde(default)]
-    thumbnails: Vec<YtDlpThumbnail>,
-    #[serde(default)]
-    entries: Option<Vec<YtDlpEntry>>,
-    #[serde(default, rename = "_type")]
-    entry_type: Option<String>,
+#[derive(Clone, Copy)]
+enum Profile {
+    AndroidVr,
+    Ios,
+    Web,
+    Music,
 }
 
-#[derive(Debug, Deserialize)]
-struct YtDlpThumbnail {
-    url: String,
-}
-
-/// Search YouTube (or YouTube Music) using `yt-dlp`.
-pub async fn search(
-    _client: &reqwest::Client,
-    cfg: &Config,
-    query: &str,
-    _music: bool,
-) -> LoadResult {
-    let target = format!("ytsearch{DEFAULT_SEARCH_LIMIT}:{query}");
-    let stdout = match run_yt_dlp(&cfg.sources.yt_dlp_path, &target).await {
-        Ok(out) => out,
-        Err(err) => return err,
+async fn request(
+    client: &Client,
+    endpoint: &str,
+    profile: Profile,
+    mut body: Value,
+) -> Result<Value, String> {
+    let browser =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/133.0.0.0 Safari/537.36";
+    let (number, agent, context) = match profile {
+        Profile::Music => ("67", browser, json!({"clientName":"WEB_REMIX","clientVersion":"1.20250312.01.00"})),
+        Profile::AndroidVr => (
+            "28",
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3 Build/SQ3A.220605.009.A1)",
+            json!({"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":32,"osName":"Android","osVersion":"12","deviceModel":"Quest 3"})),
+        Profile::Ios => (
+            "5",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; en_US)",
+            json!({"clientName":"IOS","clientVersion":"20.10.4","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"})),
+        Profile::Web => ("1", browser,
+            json!({"clientName":"WEB","clientVersion":"2.20250312.04.00"})),
     };
-
-    let tracks = match parse_ytdlp_tracks(&stdout) {
-        Ok(t) => t,
-        Err(err) => return err,
-    };
-    if tracks.is_empty() {
-        LoadResult::empty()
-    } else {
-        LoadResult::Search(tracks)
-    }
+    body["context"] = json!({"client":context});
+    body["context"]["client"]["hl"] = json!("en");
+    client
+        .post(format!("https://www.youtube.com/youtubei/v1/{endpoint}"))
+        .timeout(Duration::from_secs(20))
+        .header("User-Agent", agent)
+        .header("X-YouTube-Client-Name", number)
+        .header(
+            "X-YouTube-Client-Version",
+            context["clientVersion"].as_str().unwrap(),
+        )
+        .json(&body)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
 }
 
-/// Resolve a YouTube video or playlist URL using `yt-dlp`.
-pub async fn load_url(_client: &reqwest::Client, cfg: &Config, url: &str) -> LoadResult {
-    let stdout = match run_yt_dlp(&cfg.sources.yt_dlp_path, url).await {
-        Ok(out) => out,
-        Err(err) => return err,
-    };
-
-    parse_ytdlp_url_result(&stdout, url)
+fn failure(message: String) -> LoadResult {
+    load_error(message, Severity::Common, "InnerTubeError")
 }
 
-async fn run_yt_dlp(yt_dlp_path: &str, target: &str) -> Result<String, LoadResult> {
-    let mut cmd = Command::new(yt_dlp_path);
-    cmd.args(["--dump-json", "--flat-playlist", "--no-warnings", target])
-        .kill_on_drop(true);
-
-    debug!(yt_dlp = %yt_dlp_path, target = %target, "invoking yt-dlp");
-
-    let output = match tokio::time::timeout(YTDLP_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
-            return Err(load_error(
-                format!(
-                    "yt-dlp executable not found at '{yt_dlp_path}'. Install yt-dlp or configure sources.yt_dlp_path in cinder.toml."
-                ),
-                Severity::Common,
-                "YtDlpNotFound",
-            ));
-        }
-        Ok(Err(err)) => {
-            warn!(error = %err, yt_dlp = %yt_dlp_path, "failed to spawn yt-dlp");
-            return Err(load_error(
-                format!("Failed to execute yt-dlp: {err}"),
-                Severity::Fault,
-                "YtDlpSpawnError",
-            ));
-        }
-        Err(_) => {
-            warn!(target = %target, "yt-dlp timed out");
-            return Err(load_error(
-                "yt-dlp timed out while resolving YouTube media",
-                Severity::Common,
-                "YtDlpTimeout",
-            ));
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("yt-dlp exited with an error").trim();
-        debug!(status = %output.status, stderr = %msg, "yt-dlp returned error");
-        return Err(load_error(
-            format!("YouTube resolution failed: {msg}"),
-            Severity::Common,
-            "YtDlpError",
-        ));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Parse newline-delimited or single JSON output from `yt-dlp` into tracks.
-pub(crate) fn parse_ytdlp_tracks(stdout: &str) -> Result<Vec<Track>, LoadResult> {
-    let mut tracks = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<YtDlpEntry>(trimmed) else {
-            continue;
-        };
-        if let Some(entries) = entry.entries {
-            for child in entries {
-                if let Some(info) = entry_to_track_info(&child) {
-                    tracks.push(try_build_track(info)?);
-                }
+pub async fn search(client: &Client, _cfg: &Config, query: &str, music: bool) -> LoadResult {
+    let body = json!({"query":query});
+    if music {
+        // Prefer the Music songs shelf. Fall back to WEB if unavailable.
+        let songs = json!({"query":query,"params":"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"});
+        if let Ok(data) = request(client, "search", Profile::Music, songs).await {
+            match parse_collection(&data, false) {
+                Ok(result @ LoadResult::Search(_)) => return result,
+                Err(e) => return e,
+                _ => {}
             }
-        } else if let Some(info) = entry_to_track_info(&entry) {
-            tracks.push(try_build_track(info)?);
         }
     }
-    Ok(tracks)
-}
-
-/// Parse `yt-dlp` output for a URL, distinguishing single video vs playlist.
-pub(crate) fn parse_ytdlp_url_result(stdout: &str, original_url: &str) -> LoadResult {
-    let non_empty: Vec<&str> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    if non_empty.is_empty() {
-        return LoadResult::empty();
-    }
-
-    if non_empty.len() == 1 {
-        let Ok(entry) = serde_json::from_str::<YtDlpEntry>(non_empty[0]) else {
-            return load_error(
-                "Failed to parse yt-dlp JSON output",
-                Severity::Fault,
-                "YtDlpParseError",
-            );
-        };
-
-        if entry.entry_type.as_deref() == Some("playlist") || entry.entries.is_some() {
-            let name = entry
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "YouTube Playlist".to_string());
-            let mut tracks = Vec::new();
-            for child in entry.entries.unwrap_or_default().iter() {
-                if let Some(info) = entry_to_track_info(child) {
-                    match try_build_track(info) {
-                        Ok(t) => tracks.push(t),
-                        Err(err) => return err,
-                    }
-                }
-            }
-            return if tracks.is_empty() {
-                LoadResult::empty()
-            } else {
-                playlist_result(name, 0, tracks)
-            };
-        }
-
-        return match entry_to_track_info(&entry) {
-            Some(info) => match try_build_track(info) {
-                Ok(t) => LoadResult::Track(t),
-                Err(err) => err,
-            },
-            None => LoadResult::empty(),
-        };
-    }
-
-    // Multiple lines = flat playlist output from yt-dlp
-    let tracks = match parse_ytdlp_tracks(stdout) {
-        Ok(t) => t,
-        Err(err) => return err,
-    };
-    if tracks.is_empty() {
-        return LoadResult::empty();
-    }
-
-    if original_url.contains("list=") {
-        playlist_result("YouTube Playlist", 0, tracks)
-    } else {
-        LoadResult::Search(tracks)
+    match request(client, "search", Profile::Web, body).await {
+        Ok(data) => parse_collection(&data, false).unwrap_or_else(|e| e),
+        Err(e) => failure(e),
     }
 }
 
-fn entry_to_track_info(entry: &YtDlpEntry) -> Option<TrackInfo> {
-    let title = entry.title.as_deref()?.trim();
-    if title.is_empty() {
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+pub(super) fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && valid_id(id)
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Video(String),
+    Playlist(String),
+}
+fn target(input: &str) -> Option<Target> {
+    if is_video_id(input) {
+        return Some(Target::Video(input.into()));
+    }
+    let url = Url::parse(input).ok()?;
+    let host = url.host_str()?;
+    if !is_youtube_host(host) || !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-
-    let id = entry
-        .id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| entry.webpage_url.as_deref())
-        .or_else(|| entry.url.as_deref())?;
-
-    let is_stream = entry.is_live.unwrap_or(false)
-        || entry.live_status.as_deref() == Some("is_live");
-
-    let length = if is_stream {
-        0
-    } else {
-        entry
-            .duration
-            .filter(|d| d.is_finite() && *d >= 0.0)
-            .map(|d| (d * 1000.0).round() as u64)
-            .unwrap_or(0)
+    let param = |key: &str| {
+        url.query_pairs()
+            .find(|(k, v)| k == key && valid_id(v))
+            .map(|(_, v)| v.into_owned())
     };
+    if let Some(list) = param("list") {
+        return Some(Target::Playlist(list));
+    }
+    let mut path = url.path_segments()?;
+    let first = path.next()?;
+    let id = if host == "youtu.be" || host.ends_with(".youtu.be") {
+        first.into()
+    } else if matches!(first, "shorts" | "embed" | "live" | "v") {
+        path.next()?.to_owned()
+    } else {
+        param("v")?
+    };
+    is_video_id(&id).then_some(Target::Video(id))
+}
 
-    let author = entry
-        .uploader
-        .as_deref()
-        .or(entry.channel.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Unknown Artist")
-        .to_string();
+pub async fn load_url(client: &Client, _cfg: &Config, url: &str) -> LoadResult {
+    match target(url) {
+        Some(Target::Playlist(id)) => match request(
+            client,
+            "browse",
+            Profile::Web,
+            json!({"browseId":format!("VL{id}")}),
+        )
+        .await
+        {
+            Ok(data) => parse_collection(&data, true).unwrap_or_else(|e| e),
+            Err(e) => failure(e),
+        },
+        Some(Target::Video(id)) => {
+            match player(client, &id, |data| track_info(&data["videoDetails"])).await {
+                Ok(info) => try_build_track(info)
+                    .map(LoadResult::Track)
+                    .unwrap_or_else(|e| e),
+                Err(e) => failure(e),
+            }
+        }
+        None => LoadResult::empty(),
+    }
+}
 
-    let uri = entry
-        .webpage_url
-        .clone()
-        .filter(|u| u.starts_with("http"))
-        .or_else(|| entry.url.clone().filter(|u| u.starts_with("http")))
+async fn player<T>(
+    client: &Client,
+    id: &str,
+    extract: impl Fn(&Value) -> Option<T>,
+) -> Result<T, String> {
+    if !is_video_id(id) {
+        return Err("Invalid YouTube video ID".into());
+    }
+    let mut errors = Vec::new();
+    for profile in [Profile::AndroidVr, Profile::Ios, Profile::Web] {
+        match request(
+            client,
+            "player",
+            profile,
+            json!({"videoId":id,"contentCheckOk":true,"racyCheckOk":true}),
+        )
+        .await
+        {
+            Err(e) => errors.push(e),
+            Ok(data) => {
+                let status = &data["playabilityStatus"];
+                if status["status"].as_str().is_none_or(|s| s == "OK") {
+                    if let Some(result) = extract(&data) {
+                        return Ok(result);
+                    }
+                }
+                errors.push(
+                    status["reason"]
+                        .as_str()
+                        .unwrap_or("No usable player data")
+                        .into(),
+                );
+            }
+        }
+    }
+    Err(format!("YouTube player failed: {}", errors.join(", ")))
+}
+
+pub async fn resolve_stream_url(
+    client: &reqwest::Client,
+    video_id: &str,
+) -> Result<String, String> {
+    player(client, video_id, best_audio).await
+}
+
+fn best_audio(data: &Value) -> Option<String> {
+    data["streamingData"]["adaptiveFormats"]
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let url = f["url"].as_str()?;
+            if !matches!(Url::parse(url).ok()?.scheme(), "http" | "https") {
+                return None;
+            }
+            let mime = f["mimeType"].as_str()?;
+            let rank = match mime.split(';').next()? {
+                "audio/webm" if mime.contains("opus") => 2,
+                "audio/mp4" => 1,
+                other if other.starts_with("audio/") => 0,
+                _ => return None,
+            };
+            Some(((rank, f["bitrate"].as_u64().unwrap_or(0)), url))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, url)| url.to_owned())
+}
+
+fn label(v: &Value) -> Option<String> {
+    let s = match v.as_str().or_else(|| v["simpleText"].as_str()) {
+        Some(s) => s.to_owned(),
+        None => v["runs"]
+            .as_array()?
+            .iter()
+            .filter_map(|r| r["text"].as_str())
+            .collect(),
+    };
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+fn duration(v: &Value) -> Option<u64> {
+    let seconds = v["lengthSeconds"]
+        .as_u64()
+        .or_else(|| v["lengthSeconds"].as_str()?.parse().ok())
         .or_else(|| {
-            entry
-                .id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|vid| format!("https://www.youtube.com/watch?v={vid}"))
+            label(&v["lengthText"])?
+                .split(':')
+                .try_fold(0u64, |n, p| n.checked_mul(60)?.checked_add(p.parse().ok()?))
+        })?;
+    seconds.checked_mul(1000)
+}
+fn track_info(v: &Value) -> Option<TrackInfo> {
+    let id = v["videoId"].as_str().filter(|s| valid_id(s))?;
+    let title = label(&v["title"])?;
+    let author = [
+        "author",
+        "ownerText",
+        "shortBylineText",
+        "longBylineText",
+        "channelTitle",
+    ]
+    .iter()
+    .find_map(|key| label(&v[*key]))
+    .unwrap_or_else(|| "Unknown Artist".into());
+    let is_stream = v["isLive"] == true
+        || v["badges"].as_array().is_some_and(|badges| {
+            badges.iter().any(|b| {
+                let badge = &b["metadataBadgeRenderer"];
+                badge["style"] == "BADGE_STYLE_TYPE_LIVE_NOW" || badge["label"] == "LIVE"
+            })
+        })
+        || v["thumbnailOverlays"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|i| i["thumbnailOverlayTimeStatusRenderer"]["style"] == "LIVE")
         });
-
-    let artwork_url = entry
-        .thumbnail
-        .clone()
-        .filter(|u| !u.is_empty())
-        .or_else(|| entry.thumbnails.last().map(|t| t.url.clone()))
-        .or_else(|| {
-            entry
-                .id
-                .as_deref()
-                .filter(|s| s.len() == 11)
-                .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
-        });
-
+    let artwork_url = v["thumbnail"]["thumbnails"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .rev()
+                .find_map(|t| t["url"].as_str().filter(|s| !s.is_empty()))
+        })
+        .map(str::to_owned)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
     Some(TrackInfo {
-        identifier: id.to_string(),
-        is_seekable: !is_stream,
+        identifier: id.into(),
+        title,
         author,
-        length,
         is_stream,
+        is_seekable: !is_stream,
+        length: if is_stream {
+            0
+        } else {
+            duration(v).unwrap_or_default()
+        },
         position: 0,
-        title: title.to_string(),
-        uri,
+        uri: Some(format!("https://www.youtube.com/watch?v={id}")),
         artwork_url,
         isrc: None,
-        source_name: "youtube".to_string(),
+        source_name: "youtube".into(),
     })
+}
+
+fn music_info(item: &Value) -> Option<TrackInfo> {
+    let column =
+        |i: usize| &item["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"];
+    let details = column(1)["runs"].as_array()?;
+    let id = item["playlistItemData"]["videoId"].as_str().or_else(|| {
+        column(0)["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str()
+    })?;
+    track_info(&json!({
+        "videoId": id, "title": column(0), "author": details.first()?["text"],
+        "lengthText": details.last()?["text"],
+        "thumbnail": item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]
+    }))
+}
+
+fn collect(v: &Value, key: &str, limit: usize, tracks: &mut Vec<Track>) -> Result<(), LoadResult> {
+    if tracks.len() >= limit {
+        return Ok(());
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                collect(item, key, limit, tracks)?
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                if key == "videoRenderer" && k == "musicResponsiveListItemRenderer" {
+                    if let Some(info) = music_info(item) {
+                        tracks.push(try_build_track(info)?);
+                    }
+                } else if k == key {
+                    if let Some(info) = track_info(item) {
+                        tracks.push(try_build_track(info)?)
+                    }
+                } else {
+                    collect(item, key, limit, tracks)?
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn parse_collection(data: &Value, playlist: bool) -> Result<LoadResult, LoadResult> {
+    let mut tracks = Vec::new();
+    let (key, limit) = if playlist {
+        ("playlistVideoRenderer", usize::MAX)
+    } else {
+        ("videoRenderer", 10)
+    };
+    collect(data, key, limit, &mut tracks)?;
+    if tracks.is_empty() {
+        return Ok(LoadResult::empty());
+    }
+    if !playlist {
+        return Ok(LoadResult::Search(tracks));
+    }
+    let name = label(&data["metadata"]["playlistMetadataRenderer"]["title"])
+        .or_else(|| label(&data["header"]["playlistHeaderRenderer"]["title"]))
+        .unwrap_or_else(|| "YouTube Playlist".into());
+    Ok(playlist_result(name, 0, tracks))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn parses_single_video_json() {
-        let json = r#"{"id":"dQw4w9WgXcQ","title":"Never Gonna Give You Up","uploader":"Rick Astley","duration":213,"webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}"#;
-        let result = parse_ytdlp_url_result(json, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-        let serialized = serde_json::to_value(&result).unwrap();
-        assert_eq!(serialized["loadType"], "track");
-        assert_eq!(serialized["data"]["info"]["title"], "Never Gonna Give You Up");
-        assert_eq!(serialized["data"]["info"]["author"], "Rick Astley");
-        assert_eq!(serialized["data"]["info"]["length"], 213000);
-        assert_eq!(serialized["data"]["info"]["sourceName"], "youtube");
+    fn identifiers() {
+        let id = "aB_12-34567";
+        for input in [
+            id,
+            "https://youtu.be/aB_12-34567?t=5",
+            "https://music.youtube.com/watch?t=2&v=aB_12-34567#t",
+            "https://youtube.com/shorts/aB_12-34567",
+            "https://www.youtube-nocookie.com/embed/aB_12-34567",
+            "https://youtube.com/live/aB_12-34567",
+        ] {
+            assert_eq!(target(input), Some(Target::Video(id.into())));
+        }
+        for input in [
+            "https://youtube.com/playlist?list=PL_x",
+            "https://youtube.com/watch?v=aB_12-34567&list=PL_x",
+        ] {
+            assert_eq!(target(input), Some(Target::Playlist("PL_x".into())));
+        }
+        for input in [
+            "short",
+            "abcdefghij!",
+            "https://notyoutube.com/watch?v=aB_12-34567",
+            "https://youtu.be/",
+            "https://youtube.com/playlist?list=",
+        ] {
+            assert_eq!(target(input), None);
+        }
     }
-
     #[test]
-    fn parses_ndjson_playlist() {
-        let ndjson = concat!(
-            r#"{"id":"aaaaaaaaaaa","title":"First","channel":"Chan A","duration":100}"#,
-            "\n",
-            r#"{"id":"bbbbbbbbbbb","title":"Second","uploader":"Chan B","duration":200}"#,
+    fn music_song() {
+        let column = |runs: Value| json!({"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":runs}}});
+        let item = json!({"musicResponsiveListItemRenderer":{
+            "playlistItemData":{"videoId":"song"},
+            "flexColumns":[column(json!([{"text":"Title"}])),column(json!([{"text":"Artist"},{"text":" • "},{"text":"2:01"}]))]
+        }});
+        let LoadResult::Search(t) = parse_collection(&item, false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(t[0].info.length, 121000);
+        assert_eq!(t[0].info.author, "Artist");
+    }
+    #[test]
+    fn nested_search() {
+        let data = json!({"contents":[{"items":[{"videoRenderer":{"title":"missing id"}},{"videoRenderer":{
+            "videoId":"one","title":{"runs":[{"text":"A "},{"text":"song"}]},"ownerText":{"runs":[{"text":"Singer"}]},
+            "lengthText":{"simpleText":"1:02:03"},"thumbnail":{"thumbnails":[{"url":"small"},{"url":"large"}]}
+        }},{"videoRenderer":{"videoId":"two","title":{"simpleText":"Concert"},"lengthSeconds":"123","badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_LIVE_NOW"}}]}}]}]});
+        let LoadResult::Search(t) = parse_collection(&data, false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.len(), 2);
+        let a = &t[0].info;
+        assert_eq!(a.title, "A song");
+        assert_eq!(a.author, "Singer");
+        assert_eq!(a.length, 3723000);
+        assert_eq!(a.artwork_url.as_deref(), Some("large"));
+        assert!(t[1].info.is_stream && !t[1].info.is_seekable);
+        assert_eq!(t[1].info.length, 0);
+    }
+    #[test]
+    fn search_limit_and_encoding_failure() {
+        let item = json!({"videoRenderer":{"videoId":"x","title":"Song"}});
+        let LoadResult::Search(t) = parse_collection(&json!(vec![item; 12]), false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.len(), 10);
+        assert!(parse_collection(
+            &json!({"videoRenderer":{"videoId":"x","title":"a".repeat(70000)}}),
+            false
+        )
+        .is_err());
+    }
+    #[test]
+    fn playlist_order() {
+        let data = json!({"metadata":{"playlistMetadataRenderer":{"title":"Mix"}},"contents":[
+            {"playlistVideoRenderer":{"videoId":"one","title":"First","shortBylineText":{"simpleText":"Artist"},"lengthSeconds":"93"}},
+            {"playlistVideoRenderer":{}},{"playlistVideoRenderer":{"videoId":"two","title":"Second","lengthText":{"runs":[{"text":"3:01"}]}}}]});
+        let LoadResult::Playlist(p) = parse_collection(&data, true).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.info.name, "Mix");
+        assert_eq!(p.tracks.len(), 2);
+        assert_eq!(p.tracks[0].info.author, "Artist");
+        assert_eq!(p.tracks[0].info.length, 93000);
+        assert_eq!(p.tracks[1].info.title, "Second");
+        assert_eq!(p.tracks[1].info.length, 181000);
+    }
+    #[test]
+    fn direct_audio() {
+        let opus = r#"audio/webm; codecs="opus""#;
+        let mut formats = vec![
+            json!({"mimeType":opus,"signatureCipher":"abc","bitrate":999}),
+            json!({"mimeType":"video/mp4","url":"https://x/video"}),
+            json!({"mimeType":opus,"url":""}),
+        ];
+        let select =
+            |items: &[Value]| best_audio(&json!({"streamingData":{"adaptiveFormats":items}}));
+        assert_eq!(select(&formats), None);
+        formats.push(json!({"mimeType":"audio/mp4","bitrate":256,"url":"https://x/mp4"}));
+        assert_eq!(select(&formats).unwrap(), "https://x/mp4");
+        formats.push(
+            json!({"mimeType":opus,"bitrate":160,"url":"https://x/high","signatureCipher":"abc"}),
         );
-        let result =
-            parse_ytdlp_url_result(ndjson, "https://www.youtube.com/playlist?list=PL123");
-        let serialized = serde_json::to_value(&result).unwrap();
-        assert_eq!(serialized["loadType"], "playlist");
-        assert_eq!(serialized["data"]["tracks"].as_array().unwrap().len(), 2);
+        formats.push(json!({"mimeType":opus,"bitrate":64,"url":"https://x/low"}));
+        assert_eq!(select(&formats).unwrap(), "https://x/high");
     }
-
     #[test]
-    fn parses_embedded_playlist_object() {
-        let json = r#"{"_type":"playlist","title":"Chill Mix","entries":[{"id":"ccccccccccc","title":"Song 1","duration":60}]}"#;
-        let result = parse_ytdlp_url_result(json, "https://www.youtube.com/playlist?list=PL999");
-        let serialized = serde_json::to_value(&result).unwrap();
-        assert_eq!(serialized["loadType"], "playlist");
-        assert_eq!(serialized["data"]["info"]["name"], "Chill Mix");
-        assert_eq!(serialized["data"]["tracks"].as_array().unwrap().len(), 1);
+    fn player_details() {
+        let info=track_info(&json!({"videoId":"abc","title":"Event","author":"Host","isLive":true,"lengthSeconds":"30"})).unwrap();
+        assert!(info.is_stream);
+        assert_eq!(info.length, 0);
+        assert_eq!(info.author, "Host");
     }
 }

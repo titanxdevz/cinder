@@ -1,4 +1,7 @@
+pub mod deezer;
 pub mod http;
+pub mod jiosaavn;
+pub mod lyrics;
 pub mod soundcloud;
 pub mod sponsorblock;
 pub mod spotify;
@@ -15,6 +18,8 @@ pub enum IdentifierKind {
     YouTubeSearch { query: String, music: bool },
     SoundCloudSearch(String),
     SpotifySearch(String),
+    JioSaavn(String),
+    Deezer(String),
     YouTubeUrl(String),
     SoundCloudUrl(String),
     SpotifyUrl(String),
@@ -81,6 +86,10 @@ pub async fn load_tracks(client: &reqwest::Client, cfg: &Config, identifier: &st
             spotify::load_url(client, cfg, &url).await
         }
 
+        IdentifierKind::JioSaavn(id) => jiosaavn::load_jiosaavn(client, &id).await,
+
+        IdentifierKind::Deezer(id) => deezer::load_deezer(client, &id).await,
+
         IdentifierKind::HttpUrl(url) => {
             if !cfg.sources.http {
                 return source_disabled("HTTP");
@@ -128,6 +137,12 @@ pub fn classify_identifier(identifier: &str) -> IdentifierKind {
     if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "spsearch:") {
         return IdentifierKind::SpotifySearch(rest.trim().to_string());
     }
+    if strip_prefix_ignore_ascii_case(trimmed, "jssearch:").is_some() {
+        return IdentifierKind::JioSaavn(trimmed.to_string());
+    }
+    if strip_prefix_ignore_ascii_case(trimmed, "dzsearch:").is_some() {
+        return IdentifierKind::Deezer(trimmed.to_string());
+    }
 
     // Handle spotify:<type>:<id> URIs
     if let Some(url) = spotify_uri_to_url(trimmed) {
@@ -145,10 +160,19 @@ pub fn classify_identifier(identifier: &str) -> IdentifierKind {
             if is_spotify_host(host) {
                 return IdentifierKind::SpotifyUrl(trimmed.to_string());
             }
+            if is_host_or_sub(host, "jiosaavn.com") || is_host_or_sub(host, "saavn.com") {
+                return IdentifierKind::JioSaavn(trimmed.to_string());
+            }
+            if is_host_or_sub(host, "deezer.com") {
+                return IdentifierKind::Deezer(trimmed.to_string());
+            }
         }
         return IdentifierKind::HttpUrl(trimmed.to_string());
     }
 
+    if youtube::is_video_id(trimmed) {
+        return IdentifierKind::YouTubeUrl(trimmed.to_string());
+    }
     IdentifierKind::Unknown(trimmed.to_string())
 }
 

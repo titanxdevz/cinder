@@ -90,17 +90,40 @@ pub async fn reload_config(
 }
 
 pub async fn list_presets() -> Json<serde_json::Value> {
-    Json(serde_json::json!([
-        { "name": "flat", "description": "Default neutral audio output" },
-        { "name": "bassboost", "description": "Boosted low frequencies (+12dB sub-bass)" },
-        { "name": "nightcore", "description": "Faster tempo and higher pitch" },
-        { "name": "vaporwave", "description": "Slower tempo and lower pitch" },
-        { "name": "karaoke", "description": "Vocal attenuation filter" },
-        { "name": "8d", "description": "Rotating spatial audio effect" },
-        { "name": "soft", "description": "Gentle low-pass smoothing" },
-        { "name": "pop", "description": "Bright mid-range vocal emphasis" },
-        { "name": "treblebass", "description": "V-shaped bass and treble boost" }
-    ]))
+    let items: Vec<serde_json::Value> = crate::presets::list_presets()
+        .into_iter()
+        .map(|name| {
+            serde_json::json!({
+                "name": name,
+                "filters": crate::presets::lookup_preset(name)
+            })
+        })
+        .collect();
+    Json(serde_json::Value::Array(items))
+}
+
+#[derive(serde::Deserialize)]
+pub struct LyricsQuery {
+    pub track: String,
+    #[serde(default)]
+    pub artist: String,
+}
+
+pub async fn lyrics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LyricsQuery>,
+) -> Response {
+    if q.track.trim().is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "/v4/lyrics",
+            "Missing required query parameter: track",
+        );
+    }
+    match crate::sources::lyrics::fetch_lyrics(&state.http, &q.track, &q.artist).await {
+        Some(res) => (StatusCode::OK, Json(res)).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
 }
 
 pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
@@ -118,6 +141,9 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     if cfg.sources.spotify {
         source_managers.push("spotify".to_string());
     }
+    source_managers.push("jiosaavn".to_string());
+    source_managers.push("deezer".to_string());
+    source_managers.push("lyrics".to_string());
 
     let filters = vec![
         "volume",

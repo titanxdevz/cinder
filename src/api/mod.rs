@@ -133,6 +133,7 @@ pub fn build_router(state: Arc<AppState>, metrics_enabled: bool) -> Router {
         .route("/v4/info", get(routes::info))
         .route("/v4/stats", get(routes::stats))
         .route("/v4/presets", get(routes::list_presets))
+        .route("/v4/lyrics", get(routes::lyrics))
         .route("/v4/config/reload", post(routes::reload_config))
         .route("/v4/loadtracks", get(routes::load_tracks))
         .route("/v4/decodetrack", get(routes::decode_track_handler))

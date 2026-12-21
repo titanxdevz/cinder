@@ -144,22 +144,23 @@ async fn dns() -> Check {
     )
 }
 
+fn youtube_check() -> Check {
+    Check::new(
+        "YouTube",
+        Pass,
+        "Built-in InnerTube client (no yt-dlp required)",
+    )
+}
+
 /// Run every check before returning an error for any required dependency.
 pub async fn run(cfg: &Config) -> anyhow::Result<()> {
-    let (ffmpeg, yt_dlp, opus, discord) = tokio::join!(
+    let (ffmpeg, opus, discord) = tokio::join!(
         version(
             "ffmpeg",
             "ffmpeg",
             &["-version"],
             Fail,
             "Install ffmpeg on PATH"
-        ),
-        version(
-            "yt-dlp",
-            &cfg.sources.yt_dlp_path,
-            &["--version"],
-            Warn,
-            "Install yt-dlp or set sources.yt_dlp_path"
         ),
         version(
             "libopus",
@@ -171,7 +172,16 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
         dns(),
     );
     let [password, port, dave, guard] = config_checks(cfg);
-    let checks = [password, port, ffmpeg, yt_dlp, opus, discord, dave, guard];
+    let checks = [
+        password,
+        port,
+        ffmpeg,
+        youtube_check(),
+        opus,
+        discord,
+        dave,
+        guard,
+    ];
     for check in &checks {
         println!("{check}");
     }
@@ -218,10 +228,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn missing_optional_tool_gives_fix() {
-        let check = version("yt-dlp", "", &[], Warn, "Install yt-dlp").await;
-        assert_eq!(check.status, Warn);
-        assert!(check.detail.contains("Install yt-dlp"));
+    #[test]
+    fn youtube_is_builtin() {
+        assert_eq!(youtube_check().status, Pass);
     }
 }
