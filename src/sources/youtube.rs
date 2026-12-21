@@ -5,23 +5,23 @@ use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Profile {
+    Producer,
     AndroidVr,
     Ios,
     Web,
     Music,
 }
 
-async fn request(
-    client: &Client,
-    endpoint: &str,
-    profile: Profile,
-    mut body: Value,
-) -> Result<Value, String> {
+fn client_info(profile: Profile) -> (&'static str, &'static str, Value) {
     let browser =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/133.0.0.0 Safari/537.36";
-    let (number, agent, context) = match profile {
+    match profile {
+        Profile::Producer => (
+            "92",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            json!({"clientName":"IOS_PRODUCER","clientVersion":"0.147.945","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"})),
         Profile::Music => ("67", browser, json!({"clientName":"WEB_REMIX","clientVersion":"1.20250312.01.00"})),
         Profile::AndroidVr => (
             "28",
@@ -33,7 +33,19 @@ async fn request(
             json!({"clientName":"IOS","clientVersion":"20.10.4","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"})),
         Profile::Web => ("1", browser,
             json!({"clientName":"WEB","clientVersion":"2.20250312.04.00"})),
-    };
+    }
+}
+
+async fn request(
+    client: &Client,
+    endpoint: &str,
+    profile: Profile,
+    mut body: Value,
+) -> Result<Value, String> {
+    let (number, agent, mut context) = client_info(profile);
+    if matches!(profile, Profile::Producer) {
+        context["userAgent"] = json!(agent);
+    }
     body["context"] = json!({"client":context});
     body["context"]["client"]["hl"] = json!("en");
     client
@@ -124,6 +136,20 @@ fn target(input: &str) -> Option<Target> {
 
 pub async fn load_url(client: &Client, _cfg: &Config, url: &str) -> LoadResult {
     match target(url) {
+        Some(Target::Playlist(id)) if id.strip_prefix("RD").is_some_and(is_video_id) => {
+            let video = &id[2..];
+            match request(
+                client,
+                "next",
+                Profile::Web,
+                json!({"videoId":video,"playlistId":id}),
+            )
+            .await
+            {
+                Ok(data) => parse_radio(&data, video).unwrap_or_else(|e| e),
+                Err(e) => failure(e),
+            }
+        }
         Some(Target::Playlist(id)) => match request(
             client,
             "browse",
@@ -185,14 +211,64 @@ async fn player<T>(
     Err(format!("YouTube player failed: {}", errors.join(", ")))
 }
 
-pub async fn resolve_stream_url(
-    client: &reqwest::Client,
-    video_id: &str,
-) -> Result<String, String> {
-    player(client, video_id, best_audio).await
+/// Metadata success does not imply that the CDN will serve audio.
+/// Keep the client identity on range reads and commit only after decoded PCM.
+pub async fn open_audio(
+    client: &Client,
+    id: &str,
+    start_ms: u64,
+) -> anyhow::Result<crate::audio::AudioPipeline> {
+    open_with(client, id, start_ms, &Default::default(), true).await
 }
 
+pub async fn open_with(
+    client: &Client,
+    id: &str,
+    start_ms: u64,
+    settings: &crate::config::LavalinkConfig,
+    passthrough: bool,
+) -> anyhow::Result<crate::audio::AudioPipeline> {
+    use crate::audio::{AudioPipeline, PipelineConfig};
+    anyhow::ensure!(is_video_id(id), "invalid video ID");
+    for profile in [
+        Profile::Producer,
+        Profile::AndroidVr,
+        Profile::Ios,
+        Profile::Web,
+    ] {
+        let attempt = async {
+            let data = request(
+                client,
+                "player",
+                profile,
+                json!({"videoId":id,"contentCheckOk":true,"racyCheckOk":true}),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("player request failed"))?;
+            let url = ranked_audio(&data, passthrough)
+                .ok_or_else(|| anyhow::anyhow!("no direct audio format"))?;
+            let mut config = PipelineConfig::new(url).with_start_position_ms(start_ms);
+            config.settings = settings.clone();
+            config.user_agent = Some(client_info(profile).1.into());
+            Ok::<_, anyhow::Error>(AudioPipeline::open(config).await?)
+        };
+        match tokio::time::timeout(Duration::from_secs(7), attempt).await {
+            Ok(Ok(pipeline)) => {
+                tracing::info!(?profile, "YouTube audio decoded");
+                return Ok(pipeline);
+            }
+            Ok(Err(error)) => tracing::warn!(?profile, %error, "YouTube audio candidate failed"),
+            Err(_) => tracing::warn!(?profile, "YouTube audio candidate timed out"),
+        }
+    }
+    anyhow::bail!("no YouTube client produced audio")
+}
+
+#[cfg(test)]
 fn best_audio(data: &Value) -> Option<String> {
+    ranked_audio(data, true)
+}
+fn ranked_audio(data: &Value, passthrough: bool) -> Option<String> {
     data["streamingData"]["adaptiveFormats"]
         .as_array()?
         .iter()
@@ -208,7 +284,8 @@ fn best_audio(data: &Value) -> Option<String> {
                 other if other.starts_with("audio/") => 0,
                 _ => return None,
             };
-            Some(((rank, f["bitrate"].as_u64().unwrap_or(0)), url))
+            let rate = f["bitrate"].as_u64().unwrap_or(0);
+            Some((((passthrough && rank == 2) as u8, rate, rank), url))
         })
         .max_by_key(|(key, _)| *key)
         .map(|(_, url)| url.to_owned())
@@ -335,6 +412,17 @@ fn collect(v: &Value, key: &str, limit: usize, tracks: &mut Vec<Track>) -> Resul
     Ok(())
 }
 
+fn parse_radio(data: &Value, seed: &str) -> Result<LoadResult, LoadResult> {
+    let mut tracks = Vec::new();
+    collect(data, "playlistPanelVideoRenderer", 50, &mut tracks)?;
+    let mut seen = std::collections::HashSet::new();
+    tracks.retain(|t| t.info.identifier != seed && seen.insert(t.info.identifier.clone()));
+    if tracks.is_empty() {
+        return Ok(LoadResult::empty());
+    }
+    Ok(playlist_result("YouTube Radio", 0, tracks))
+}
+
 fn parse_collection(data: &Value, playlist: bool) -> Result<LoadResult, LoadResult> {
     let mut tracks = Vec::new();
     let (key, limit) = if playlist {
@@ -358,6 +446,15 @@ fn parse_collection(data: &Value, playlist: bool) -> Result<LoadResult, LoadResu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn radio_excludes_seed_and_repeated_upload_ids() {
+        let data = json!({"contents":(["seed","other","other"].map(|id|json!({"playlistPanelVideoRenderer":{"videoId":id,"title":"Music"}})))});
+        let LoadResult::Playlist(p) = parse_radio(&data, "seed").unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.tracks.len(), 1);
+        assert_eq!(p.tracks[0].info.identifier, "other");
+    }
     #[test]
     fn identifiers() {
         let id = "aB_12-34567";
@@ -471,5 +568,32 @@ mod tests {
         assert!(info.is_stream);
         assert_eq!(info.length, 0);
         assert_eq!(info.author, "Host");
+    }
+}
+
+#[cfg(test)]
+mod playback_checks {
+    #[tokio::test]
+    #[ignore = "live network required"]
+    async fn youtube_pcm_to_opus() {
+        let client = reqwest::Client::new();
+        let mut encoder = crate::audio::OpusEncoder::new().unwrap();
+        for offset in [0, 30000] {
+            let mut pipe = super::open_audio(&client, "xtJcd3xPJn4", offset)
+                .await
+                .unwrap();
+            let mut peak = 0f32;
+            for _ in 0..250 {
+                let crate::audio::AudioFrame::Pcm(pcm) = pipe.next_frame().await.unwrap().unwrap()
+                else {
+                    panic!("expected AAC")
+                };
+                peak = peak.max(pcm.iter().map(|v| v.abs()).fold(0f32, f32::max));
+                assert!(!encoder.encode_float(&pcm).unwrap().is_empty());
+            }
+            assert!(peak > 0.003);
+            eprintln!("offset={offset} frames=250 peak={peak}");
+            drop(pipe);
+        }
     }
 }

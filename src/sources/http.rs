@@ -89,7 +89,7 @@ fn extract_port(url: &str) -> u16 {
         .unwrap_or_else(|| default_port_for_url(url))
 }
 
-async fn check_ssrf_target(url: &str) -> Result<(), LoadResult> {
+pub(crate) async fn check_ssrf_target(url: &str) -> Result<(), LoadResult> {
     if allow_private_http() {
         return Ok(());
     }

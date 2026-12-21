@@ -1,7 +1,7 @@
 //! Runtime diagnostics for cinder doctor.
 use crate::config::Config;
 use std::{fmt, time::Duration};
-use tokio::{net::lookup_host, process::Command, time::timeout};
+use tokio::{net::lookup_host, time::timeout};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -103,30 +103,6 @@ fn config_checks(cfg: &Config) -> [Check; 4] {
     ]
 }
 
-async fn version(
-    name: &'static str,
-    binary: &str,
-    args: &[&str],
-    severity: Status,
-    hint: &str,
-) -> Check {
-    let mut command = Command::new(binary);
-    command.args(args).kill_on_drop(true);
-    let reason = match timeout(LIMIT, command.output()).await {
-        Err(_) => "timed out".to_owned(),
-        Ok(Err(e)) => format!("cannot run {binary} ({e})"),
-        Ok(Ok(out)) if !out.status.success() => format!("{binary} returned {}", out.status),
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = stdout.lines().map(str::trim).find(|s| !s.is_empty()) {
-                return Check::new(name, Pass, line);
-            }
-            "no version reported".to_owned()
-        }
-    };
-    Check::new(name, severity, format!("{reason} — {hint}"))
-}
-
 async fn dns() -> Check {
     const HOST: &str = "discord.com:443";
     let reason = match timeout(LIMIT, lookup_host(HOST)).await {
@@ -154,28 +130,13 @@ fn youtube_check() -> Check {
 
 /// Run every check before returning an error for any required dependency.
 pub async fn run(cfg: &Config) -> anyhow::Result<()> {
-    let (ffmpeg, opus, discord) = tokio::join!(
-        version(
-            "ffmpeg",
-            "ffmpeg",
-            &["-version"],
-            Fail,
-            "Install ffmpeg on PATH"
-        ),
-        version(
-            "libopus",
-            "pkg-config",
-            &["--modversion", "opus"],
-            Fail,
-            "Install pkg-config and libopus development files"
-        ),
-        dns(),
-    );
+    let discord = dns().await;
+    let opus = Check::new("libopus", Pass, opus::version());
     let [password, port, dave, guard] = config_checks(cfg);
     let checks = [
         password,
         port,
-        ffmpeg,
+        Check::new("audio", Pass, "Symphonia / Rubato"),
         youtube_check(),
         opus,
         discord,

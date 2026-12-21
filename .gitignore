@@ -1,4 +1,5 @@
 /target
 cinder.toml
+.temp-pass
 *.log
 .DS_Store

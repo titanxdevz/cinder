@@ -189,7 +189,8 @@ impl FramePacer {
             self.interval.reset();
         }
 
-        let now = self.interval.tick().await;
+        self.interval.tick().await;
+        let now = Instant::now();
         let jitter_us = if now >= self.next_deadline {
             (now - self.next_deadline).as_micros() as u64
         } else {

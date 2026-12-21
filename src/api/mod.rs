@@ -21,6 +21,8 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use crate::config::Config;
 use crate::protocol::ErrorResponse;
 use crate::session::SessionManager;
+use crate::voice::worker::VoiceWorkerHandle;
+use dashmap::DashMap;
 
 use self::metrics::SystemMonitor;
 
@@ -38,6 +40,7 @@ pub struct AppState {
     pub config: Arc<RwLock<Config>>,
     pub config_path: Option<PathBuf>,
     pub sessions: Arc<SessionManager>,
+    pub voice_workers: DashMap<(String, String), VoiceWorkerHandle>,
     pub http: reqwest::Client,
     pub monitor: Arc<SystemMonitor>,
     pub started_at: Instant,
@@ -149,10 +152,7 @@ pub fn build_router(state: Arc<AppState>, metrics_enabled: bool) -> Router {
                 .patch(routes::update_player)
                 .delete(routes::destroy_player),
         )
-        .route(
-            "/v4/routeplanner/status",
-            get(routes::routeplanner_status),
-        )
+        .route("/v4/routeplanner/status", get(routes::routeplanner_status))
         .route(
             "/v4/routeplanner/free/address",
             post(routes::routeplanner_free_address),
@@ -181,7 +181,10 @@ pub async fn serve_with_path(cfg: Config, config_path: Option<PathBuf>) -> anyho
     let started_at = Instant::now();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(format!("cinder/{} (Lavalink v4)", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!(
+            "cinder/{} (Lavalink v4)",
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()?;
 
     let sessions = Arc::new(SessionManager::new(
@@ -198,12 +201,14 @@ pub async fn serve_with_path(cfg: Config, config_path: Option<PathBuf>) -> anyho
         config: Arc::new(RwLock::new(cfg)),
         config_path,
         sessions: sessions.clone(),
+        voice_workers: DashMap::new(),
         http,
         monitor: monitor.clone(),
         started_at,
     });
 
     // Background periodic stats broadcast, track completion ticks, & expired session reaper.
+    let bg_state = state.clone();
     let bg_sessions = sessions;
     let bg_monitor = monitor;
     tokio::spawn(async move {
@@ -218,7 +223,8 @@ pub async fn serve_with_path(cfg: Config, config_path: Option<PathBuf>) -> anyho
             tokio::select! {
                 _ = stats_tick.tick() => {
                     let (_s, players, playing) = bg_sessions.counts();
-                    let stats = bg_monitor.collect_stats(players, playing);
+                    let mut stats = bg_monitor.collect_stats(players, playing);
+                    let frames=bg_sessions.frame_stats();if players>0{stats.frame_stats=Some(frames);}
                     bg_sessions.broadcast_stats(&stats);
                 }
                 _ = player_tick.tick() => {
@@ -226,6 +232,7 @@ pub async fn serve_with_path(cfg: Config, config_path: Option<PathBuf>) -> anyho
                 }
                 _ = sweep_tick.tick() => {
                     bg_sessions.sweep_expired();
+                    reap_voice_workers(&bg_sessions, &bg_state.voice_workers);
                 }
             }
         }
@@ -263,5 +270,55 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+fn reap_voice_workers(
+    sessions: &SessionManager,
+    workers: &DashMap<(String, String), VoiceWorkerHandle>,
+) {
+    workers.retain(|(session_id, _), worker| {
+        if worker.tx.is_closed() {
+            return false;
+        }
+        if sessions.has_session(session_id) {
+            return true;
+        }
+        let _ = worker
+            .tx
+            .try_send(crate::voice::worker::VoiceCommand::Shutdown);
+        false
+    });
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use crate::voice::worker::{VoiceCommand, VoiceConnectParams};
+
+    #[test]
+    fn reaper_keeps_live_session_and_stops_orphan() {
+        let sessions = SessionManager::new(60, 10);
+        let (sid, conn, _, _events) = sessions.create_or_resume("user".into(), None, None);
+        let workers = DashMap::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let params = VoiceConnectParams {
+            channel_id: Some("42".into()),
+            guild_id: "guild".into(),
+            user_id: "user".into(),
+            session_id: "voice".into(),
+            token: "test".into(),
+            endpoint: "example.invalid".into(),
+        };
+        workers.insert(
+            (sid.clone(), "guild".into()),
+            VoiceWorkerHandle { tx, params },
+        );
+        reap_voice_workers(&sessions, &workers);
+        assert_eq!(workers.len(), 1);
+        sessions.disconnect(&sid, conn);
+        reap_voice_workers(&sessions, &workers);
+        assert!(workers.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(VoiceCommand::Shutdown)));
     }
 }

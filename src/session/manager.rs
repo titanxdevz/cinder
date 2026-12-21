@@ -7,14 +7,24 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::protocol::{
-    OutgoingMessage, PlayerResponse, SessionResponse, StatsResponse, Track, UpdatePlayerRequest,
-    UpdateSessionRequest,
+    FrameStats, LoadException, OutgoingMessage, PlayerEvent, PlayerResponse, SessionResponse,
+    Severity, StatsResponse, Track, TrackEndReason, UpdatePlayerRequest, UpdateSessionRequest,
 };
 
 use super::player::Player;
 
 const WS_CHANNEL_CAPACITY: usize = 256;
-const MAX_QUEUED_EVENTS: usize = 128;
+const MAX_QUEUED_EVENTS: usize = 1024;
+static IDS: AtomicU64 = AtomicU64::new(1);
+fn serial() -> u64 {
+    IDS.fetch_add(1, Ordering::Relaxed)
+}
+#[derive(Debug, Clone, Copy)]
+pub enum PlaybackEnd {
+    Finished,
+    Failed(&'static str),
+    Stuck(u64),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -77,37 +87,39 @@ impl Session {
     }
 
     fn enqueue_or_send(&mut self, msg: OutgoingMessage) {
-        if let Some(ref tx) = self.tx {
-            match tx.try_send(msg) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(session_id = %self.id, "WS outbound queue full; dropping message");
-                }
-                Err(mpsc::error::TrySendError::Closed(msg)) => {
-                    self.tx = None;
-                    if self.resuming {
-                        self.push_event_queue(msg);
-                    }
-                }
-            }
-        } else if self.resuming {
-            self.push_event_queue(msg);
+        if self.tx.is_none() && !self.resuming {
+            return;
         }
-    }
-
-    fn push_event_queue(&mut self, msg: OutgoingMessage) {
+        if !self.event_queue.is_empty() {
+            self.event_queue.retain(|old|!matches!((old,&msg),
+                (OutgoingMessage::Stats(_),OutgoingMessage::Stats(_))) &&
+                !matches!((old,&msg),(OutgoingMessage::PlayerUpdate{guild_id:a,..},OutgoingMessage::PlayerUpdate{guild_id:b,..}) if a==b));
+        }
         if self.event_queue.len() >= MAX_QUEUED_EVENTS {
-            self.event_queue.pop_front();
+            if let Some(i) = self
+                .event_queue
+                .iter()
+                .position(|m| !matches!(m, OutgoingMessage::Event(_)))
+            {
+                self.event_queue.remove(i);
+            } else if matches!(msg, OutgoingMessage::Event(_)) {
+                tracing::error!("session lifecycle backlog exhausted; forcing resync");
+                self.tx = None;
+                self.resuming = false;
+                self.event_queue.clear();
+                return;
+            } else {
+                return;
+            }
         }
         self.event_queue.push_back(msg);
+        self.flush_queued_events();
     }
-
     fn flush_queued_events(&mut self) {
-        let Some(ref tx) = self.tx else {
-            return;
-        };
+        let Some(tx) = &self.tx else { return };
         while let Some(msg) = self.event_queue.pop_front() {
-            if tx.try_send(msg).is_err() {
+            if let Err(err) = tx.try_send(msg) {
+                self.event_queue.push_front(err.into_inner());
                 break;
             }
         }
@@ -127,6 +139,10 @@ pub struct SessionManager {
     default_timeout_secs: u64,
     max_players_per_session: usize,
     next_conn_id: AtomicU64,
+    sent: AtomicU64,
+    missed: AtomicU64,
+    late: AtomicU64,
+    udp_errors: AtomicU64,
 }
 
 impl SessionManager {
@@ -136,6 +152,10 @@ impl SessionManager {
             default_timeout_secs,
             max_players_per_session,
             next_conn_id: AtomicU64::new(1),
+            sent: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            udp_errors: AtomicU64::new(0),
         }
     }
 
@@ -163,10 +183,14 @@ impl SessionManager {
                     }
                     session.tx = Some(tx);
                     // Send Ready first before flushing buffered events.
-                    let _ = session.tx.as_ref().unwrap().try_send(OutgoingMessage::Ready {
-                        resumed: true,
-                        session_id: id.clone(),
-                    });
+                    let _ = session
+                        .tx
+                        .as_ref()
+                        .unwrap()
+                        .try_send(OutgoingMessage::Ready {
+                            resumed: true,
+                            session_id: id.clone(),
+                        });
                     session.flush_queued_events();
                     tracing::info!(session_id = %id, conn_id = conn_id, user_id = %user_id, "Resumed session");
                     return (id, conn_id, true, rx);
@@ -216,7 +240,9 @@ impl SessionManager {
         };
 
         if remove_now {
-            self.sessions.remove(session_id);
+            self.sessions.remove_if(session_id, |_, s| {
+                s.conn_id == conn_id && !s.connected && !s.resuming
+            });
             tracing::info!(session_id = %session_id, "Removed non-resuming session on disconnect");
         } else {
             tracing::info!(session_id = %session_id, "Session disconnected; keeping for resume window");
@@ -232,12 +258,10 @@ impl SessionManager {
             .map(|entry| entry.key().clone())
             .collect();
 
-        let count = expired.len();
-        for id in expired {
-            self.sessions.remove(&id);
-            tracing::info!(session_id = %id, "Expired disconnected session");
-        }
-        count
+        expired
+            .into_iter()
+            .filter(|id| self.sessions.remove_if(id, |_, s| s.is_expired()).is_some())
+            .count()
     }
 
     pub fn update_session(
@@ -269,6 +293,10 @@ impl SessionManager {
         self.sessions.contains_key(session_id)
     }
 
+    pub fn session_user_id(&self, session_id: &str) -> Option<String> {
+        self.sessions.get(session_id).map(|s| s.user_id.clone())
+    }
+
     pub fn upsert_and_update_player(
         &self,
         session_id: &str,
@@ -277,6 +305,19 @@ impl SessionManager {
         no_replace: bool,
         resolved_track: Option<Option<Track>>,
     ) -> Result<PlayerResponse, SessionError> {
+        self.update_with_playback(session_id, guild_id, req, no_replace, resolved_track)
+            .map(|(player, _)| player)
+    }
+
+    /// Decide whether to restart audio under the same lock as noReplace.
+    pub(crate) fn update_with_playback(
+        &self,
+        session_id: &str,
+        guild_id: &str,
+        req: &UpdatePlayerRequest,
+        no_replace: bool,
+        resolved_track: Option<Option<Track>>,
+    ) -> Result<(PlayerResponse, bool), SessionError> {
         let mut session = self
             .sessions
             .get_mut(session_id)
@@ -288,20 +329,32 @@ impl SessionManager {
             return Err(SessionError::MaxPlayersExceeded);
         }
 
-        let (resp, events) = {
+        let (resp, events, restart) = {
             let player = session
                 .players
                 .entry(guild_id.to_string())
                 .or_insert_with(|| Player::new(guild_id.to_string()));
+            let restart = match &resolved_track {
+                Some(Some(_)) => !no_replace || player.track.is_none(),
+                Some(None) => false,
+                None => req.position.is_some() && player.track.is_some(),
+            };
+            if restart
+                || matches!(resolved_track, Some(None))
+                || req.voice.as_ref().is_some_and(|v| v != &player.voice)
+            {
+                player.generation = serial();
+                player.sending = false;
+            }
             let outcome = player.apply_update(req, no_replace, resolved_track);
-            (player.to_response(), outcome.events)
+            (player.to_response(), outcome.events, restart)
         };
 
         for ev in events {
             session.enqueue_or_send(ev);
         }
 
-        Ok(resp)
+        Ok((resp, restart))
     }
 
     pub fn destroy_player(&self, session_id: &str, guild_id: &str) -> Result<bool, SessionError> {
@@ -329,26 +382,205 @@ impl SessionManager {
         }
     }
 
-    /// Advances track completion checks across all sessions and emits
-    /// `TrackEndEvent { reason: Finished }` + `PlayerUpdate` for finished tracks.
-    pub fn tick_players(&self) -> usize {
-        let mut finished = 0usize;
-        for mut entry in self.sessions.iter_mut() {
-            let session = entry.value_mut();
-            let mut events = Vec::new();
-            for player in session.players.values_mut() {
-                if let Some(ev) = player.check_finished() {
-                    finished += 1;
-                    events.extend(ev);
-                }
-            }
-            for ev in events {
-                session.enqueue_or_send(ev);
+    pub fn bind_worker(&self, sid: &str, gid: &str) -> u64 {
+        let id = serial();
+        if let Some(mut s) = self.sessions.get_mut(sid) {
+            if let Some(p) = s.players.get_mut(gid) {
+                p.worker_id = id;
+                p.connected = false;
+                p.sending = false;
+                p.ping = -1;
             }
         }
-        finished
+        id
     }
+    pub fn generation(&self, sid: &str, gid: &str) -> Option<u64> {
+        Some(self.sessions.get(sid)?.players.get(gid)?.generation)
+    }
+    pub fn tick_players(&self) {
+        for mut s in self.sessions.iter_mut() {
+            s.flush_queued_events();
+            if !s.connected {
+                continue;
+            }
+            let mut events = Vec::new();
+            for p in s.players.values_mut() {
+                if p.track.is_some() && p.last_updated.elapsed() >= Duration::from_secs(5) {
+                    p.last_updated = Instant::now();
+                    events.push(OutgoingMessage::PlayerUpdate {
+                        guild_id: p.guild_id.clone(),
+                        state: p.to_state(),
+                    });
+                }
+            }
+            for e in events {
+                s.enqueue_or_send(e)
+            }
+        }
+    }
+    pub fn record_gap(&self, interval: Duration) {
+        if interval >= Duration::from_millis(40) {
+            self.late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn send_error(&self) {
+        self.udp_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn transport_metrics(&self) -> String {
+        format!(
+            "cinder_audio_gaps_40ms_total {}\ncinder_audio_udp_errors_total {}\n",
+            self.late.load(Ordering::Relaxed),
+            self.udp_errors.load(Ordering::Relaxed)
+        )
+    }
+    pub fn frame_stats(&self) -> FrameStats {
+        let missed = self.missed.swap(0, Ordering::Relaxed) as i64;
+        FrameStats {
+            sent: self.sent.swap(0, Ordering::Relaxed) as i64,
+            nulled: missed,
+            deficit: missed,
+        }
+    }
+}
 
+#[derive(Clone)]
+pub struct Feedback {
+    pub sessions: std::sync::Arc<SessionManager>,
+    pub sid: String,
+    pub gid: String,
+    pub worker: u64,
+    pub generation: u64,
+}
+impl Feedback {
+    fn update(&self, track: bool, f: impl FnOnce(&mut Player, &mut Vec<OutgoingMessage>)) -> bool {
+        let Some(mut session) = self.sessions.sessions.get_mut(&self.sid) else {
+            return false;
+        };
+        let Some(p) = session.players.get_mut(&self.gid) else {
+            return false;
+        };
+        if p.worker_id != self.worker
+            || (track && (p.generation != self.generation || p.track.is_none()))
+        {
+            return false;
+        }
+        let mut events = Vec::new();
+        f(p, &mut events);
+        for e in events {
+            session.enqueue_or_send(e)
+        }
+        true
+    }
+    fn state(p: &Player) -> OutgoingMessage {
+        OutgoingMessage::PlayerUpdate {
+            guild_id: p.guild_id.clone(),
+            state: p.to_state(),
+        }
+    }
+    pub fn ready(&self) {
+        self.update(false, |p, e| {
+            p.connected = true;
+            e.push(Self::state(p))
+        });
+    }
+    pub fn ping(&self, ms: i64) {
+        self.update(false, |p, _| p.ping = ms);
+    }
+    pub fn closed(&self, code: u16, reason: String, remote: bool) {
+        self.update(false, |p, e| {
+            p.connected = false;
+            p.sending = false;
+            p.ping = -1;
+            e.push(Self::state(p));
+            e.push(OutgoingMessage::Event(PlayerEvent::WebSocketClosedEvent {
+                guild_id: p.guild_id.clone(),
+                code,
+                reason,
+                by_remote: remote,
+            }));
+        });
+    }
+    pub fn position(&self) -> Option<(u64, Option<u64>)> {
+        let s = self.sessions.sessions.get(&self.sid)?;
+        let p = s.players.get(&self.gid)?;
+        (p.worker_id == self.worker && p.generation == self.generation && p.track.is_some())
+            .then_some((p.position, p.end_time))
+    }
+    pub fn sent(&self) {
+        self.sessions.sent.fetch_add(1, Ordering::Relaxed);
+        self.update(true, |p, e| {
+            p.position = p.position.saturating_add(20);
+            let resumed = !p.sending;
+            p.sending = true;
+            if !p.started {
+                p.started = true;
+                e.push(OutgoingMessage::Event(PlayerEvent::TrackStartEvent {
+                    guild_id: p.guild_id.clone(),
+                    track: p.track.clone().unwrap(),
+                }));
+            }
+            if resumed {
+                e.push(Self::state(p))
+            }
+        });
+    }
+    pub fn missed(&self) {
+        self.sessions.missed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn buffering(&self) {
+        self.update(true, |p, e| {
+            if p.sending {
+                p.sending = false;
+                e.push(Self::state(p))
+            }
+        });
+    }
+    pub fn finish(&self, reason: PlaybackEnd) {
+        self.update(true, |p, e| {
+            let guild_id = p.guild_id.clone();
+            let track = p.track.take().unwrap();
+            p.started = false;
+            p.sending = false;
+            p.position = 0;
+            p.end_time = None;
+            let end = match reason {
+                PlaybackEnd::Finished => Some(TrackEndReason::Finished),
+                PlaybackEnd::Failed(message) => {
+                    e.push(OutgoingMessage::Event(PlayerEvent::TrackExceptionEvent {
+                        guild_id: guild_id.clone(),
+                        track: track.clone(),
+                        exception: LoadException {
+                            message: Some(message.into()),
+                            severity: Severity::Common,
+                            cause: "AudioPlayback".into(),
+                            cause_stack_trace: None,
+                        },
+                    }));
+                    Some(TrackEndReason::LoadFailed)
+                }
+                PlaybackEnd::Stuck(threshold_ms) => {
+                    // lavalink-client advances the queue on Stuck itself.
+                    e.push(OutgoingMessage::Event(PlayerEvent::TrackStuckEvent {
+                        guild_id: guild_id.clone(),
+                        track: track.clone(),
+                        threshold_ms,
+                    }));
+                    None
+                }
+            };
+            if let Some(reason) = end {
+                e.push(OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
+                    guild_id,
+                    track,
+                    reason,
+                }));
+            }
+            e.push(Self::state(p))
+        });
+    }
+}
+
+impl SessionManager {
     /// Returns `(sessions, players, playing_players)`.
     pub fn counts(&self) -> (usize, usize, usize) {
         let mut sessions = 0usize;
@@ -369,7 +601,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{PlayerEvent, TrackEndReason, TrackInfo};
+    use crate::protocol::{PlayerEvent, TrackInfo};
 
     fn sample_track(length_ms: u64, is_stream: bool) -> Track {
         Track {
@@ -393,12 +625,79 @@ mod tests {
     }
 
     #[test]
+    fn late_voice_join_restores_paused_track_and_position() {
+        use crate::voice::worker::VoiceCommand;
+        let mgr = SessionManager::new(60, 10);
+        let (sid, _, _, _rx) = mgr.create_or_resume("user".into(), None, None);
+        let play = UpdatePlayerRequest {
+            paused: Some(true),
+            position: Some(1234),
+            ..Default::default()
+        };
+        mgr.upsert_and_update_player(
+            &sid,
+            "guild",
+            &play,
+            false,
+            Some(Some(sample_track(5000, false))),
+        )
+        .unwrap();
+        let join = UpdatePlayerRequest {
+            voice: Some(crate::protocol::VoiceState {
+                token: "test".into(),
+                endpoint: "example.invalid".into(),
+                session_id: "session".into(),
+                channel_id: Some("42".into()),
+            }),
+            ..Default::default()
+        };
+        let (player, restart) = mgr
+            .update_with_playback(&sid, "guild", &join, false, None)
+            .unwrap();
+        assert!(!restart);
+        let http = reqwest::Client::new();
+        assert!(matches!(
+            VoiceCommand::for_update(&http, &player, true, false, None),
+            Some(VoiceCommand::Play {
+                paused: true,
+                start_ms: 1234,
+                ..
+            })
+        ));
+        assert!(VoiceCommand::for_update(&http, &player, restart, false, None).is_none());
+    }
+
+    #[test]
+    fn no_replace_preserves_audio_but_seek_restarts_it() {
+        let mgr = SessionManager::new(60, 10);
+        let (sid, _, _, _rx) = mgr.create_or_resume("user".into(), None, None);
+        let req = UpdatePlayerRequest::default();
+        for expected in [true, false] {
+            let track = Some(Some(sample_track(5000, false)));
+            let (_, restart) = mgr
+                .update_with_playback(&sid, "guild", &req, true, track)
+                .unwrap();
+            assert_eq!(restart, expected);
+        }
+        let seek = UpdatePlayerRequest {
+            position: Some(700),
+            ..Default::default()
+        };
+        let (_, restart) = mgr
+            .update_with_playback(&sid, "guild", &seek, false, None)
+            .unwrap();
+        assert!(restart);
+    }
+
+    #[test]
     fn displaced_socket_disconnect_does_not_clobber_resumed_session() {
         let mgr = SessionManager::new(60, 10);
-        let (sid, conn1, resumed1, mut rx1) =
-            mgr.create_or_resume("user-1".into(), None, None);
+        let (sid, conn1, resumed1, mut rx1) = mgr.create_or_resume("user-1".into(), None, None);
         assert!(!resumed1);
-        assert!(matches!(rx1.try_recv(), Ok(OutgoingMessage::Ready { resumed: false, .. })));
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(OutgoingMessage::Ready { resumed: false, .. })
+        ));
 
         mgr.update_session(
             &sid,
@@ -415,7 +714,10 @@ mod tests {
         assert_eq!(sid, sid2);
         assert!(resumed2);
         assert_ne!(conn1, conn2);
-        assert!(matches!(rx2.try_recv(), Ok(OutgoingMessage::Ready { resumed: true, .. })));
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(OutgoingMessage::Ready { resumed: true, .. })
+        ));
 
         // Old socket exits and calls disconnect with stale conn1.
         mgr.disconnect(&sid, conn1);
@@ -445,33 +747,86 @@ mod tests {
         assert!(mgr.has_session(&sid));
     }
 
-    #[tokio::test]
-    async fn tick_players_emits_track_end_finished() {
+    #[test]
+    fn full_channel_replays_terminal_event_after_capacity_returns() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut s = Session::new("s".into(), "u".into(), None, 30, 1, tx);
+        let event = OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
+            guild_id: "g".into(),
+            track: sample_track(100, false),
+            reason: TrackEndReason::Finished,
+        });
+        s.enqueue_or_send(event.clone());
+        s.enqueue_or_send(event.clone());
+        assert_eq!(s.event_queue.len(), 1);
+        assert_eq!(rx.try_recv().unwrap(), event);
+        s.flush_queued_events();
+        assert_eq!(rx.try_recv().unwrap(), event);
+        assert!(s.event_queue.is_empty());
+    }
+    #[test]
+    fn repeated_lifecycle_cleanup() {
         let mgr = SessionManager::new(60, 10);
-        let (sid, _conn, _resumed, mut rx) =
-            mgr.create_or_resume("user-2".into(), None, None);
-        let _ = rx.try_recv(); // Ready
-
-        let req = UpdatePlayerRequest::default();
-        mgr.upsert_and_update_player(&sid, "guild-1", &req, false, Some(Some(sample_track(20, false))))
+        for _ in 0..1000 {
+            let (id, conn, _, _rx) = mgr.create_or_resume("u".into(), None, None);
+            mgr.upsert_and_update_player(
+                &id,
+                "g",
+                &Default::default(),
+                false,
+                Some(Some(sample_track(100, false))),
+            )
             .unwrap();
-        let _ = rx.try_recv(); // TrackStartEvent
-        let _ = rx.try_recv(); // PlayerUpdate
+            mgr.destroy_player(&id, "g").unwrap();
+            mgr.disconnect(&id, conn);
+        }
+        assert_eq!(mgr.counts(), (0, 0, 0));
+    }
 
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        let finished = mgr.tick_players();
-        assert_eq!(finished, 1);
-
-        let ev = rx.try_recv().expect("expected TrackEndEvent");
-        assert!(matches!(
-            ev,
-            OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
-                reason: TrackEndReason::Finished,
-                ..
-            })
-        ));
-        let upd = rx.try_recv().expect("expected PlayerUpdate");
-        assert!(matches!(upd, OutgoingMessage::PlayerUpdate { .. }));
-        assert!(mgr.get_player(&sid, "guild-1").unwrap().track.is_none());
+    #[tokio::test]
+    async fn sent_frames_own_clock_and_completion() {
+        let mgr = std::sync::Arc::new(SessionManager::new(60, 10));
+        let (sid, _, _, mut rx) = mgr.create_or_resume("user".into(), None, None);
+        let play = || {
+            mgr.upsert_and_update_player(
+                &sid,
+                "g",
+                &Default::default(),
+                false,
+                Some(Some(sample_track(20, false))),
+            )
+            .unwrap()
+        };
+        play();
+        let fb = Feedback {
+            sessions: mgr.clone(),
+            sid: sid.clone(),
+            gid: "g".into(),
+            worker: mgr.bind_worker(&sid, "g"),
+            generation: mgr.generation(&sid, "g").unwrap(),
+        };
+        fb.ready();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        mgr.tick_players();
+        assert_eq!(fb.position(), Some((0, None)));
+        assert_eq!(mgr.counts().2, 0);
+        fb.sent();
+        assert_eq!(fb.position(), Some((20, None)));
+        assert_eq!(mgr.counts().2, 1);
+        fb.finish(PlaybackEnd::Finished);
+        fb.finish(PlaybackEnd::Finished);
+        assert_eq!(fb.position(), None);
+        let mut ends = 0;
+        while let Ok(e) = rx.try_recv() {
+            if matches!(e, OutgoingMessage::Event(PlayerEvent::TrackEndEvent { .. })) {
+                ends += 1
+            }
+        }
+        assert_eq!(ends, 1);
+        play();
+        fb.sent();
+        fb.finish(PlaybackEnd::Failed("stale"));
+        assert!(mgr.get_player(&sid, "g").unwrap().track.is_some());
+        assert_eq!(mgr.get_player(&sid, "g").unwrap().state.position, 0);
     }
 }

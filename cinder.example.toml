@@ -8,9 +8,10 @@ metrics_enabled = true
 session_timeout_secs = 60
 stats_interval_secs = 60
 max_players_per_session = 500
-buffer_duration_ms = 400
-frame_buffer_duration_ms = 5000
+buffer_duration_ms = 140
+frame_buffer_duration_ms = 800
 opus_encoding_quality = 10
+opus_bitrate = 96000
 resampling_quality = "HIGH"
 track_stuck_threshold_ms = 10000
 

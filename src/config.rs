@@ -52,6 +52,8 @@ pub struct LavalinkConfig {
     pub frame_buffer_duration_ms: u64,
     #[serde(default = "default_opus_quality")]
     pub opus_encoding_quality: u8,
+    #[serde(default = "default_bitrate")]
+    pub opus_bitrate: u32,
     #[serde(default = "default_resampling")]
     pub resampling_quality: String,
     #[serde(default = "default_stuck_ms")]
@@ -88,20 +90,51 @@ pub struct VoiceConfig {
     pub encryption_mode: String,
 }
 
-fn default_host() -> String { "0.0.0.0".into() }
-fn default_port() -> u16 { 2333 }
-fn default_password() -> String { "youshallnotpass".into() }
-fn default_true() -> bool { true }
-fn default_session_timeout() -> u64 { 60 }
-fn default_stats_interval() -> u64 { 60 }
-fn default_max_players() -> usize { 500 }
-fn default_buffer_ms() -> u64 { 400 }
-fn default_frame_buffer_ms() -> u64 { 5000 }
-fn default_opus_quality() -> u8 { 10 }
-fn default_resampling() -> String { "HIGH".into() }
-fn default_stuck_ms() -> u64 { 10000 }
-fn default_yt_dlp() -> String { "yt-dlp".into() }
-fn default_encryption() -> String { "aead_xchacha20_poly1305_rtpsize".into() }
+fn default_host() -> String {
+    "0.0.0.0".into()
+}
+fn default_port() -> u16 {
+    2333
+}
+fn default_password() -> String {
+    "youshallnotpass".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_session_timeout() -> u64 {
+    60
+}
+fn default_stats_interval() -> u64 {
+    60
+}
+fn default_max_players() -> usize {
+    500
+}
+fn default_bitrate() -> u32 {
+    96000
+}
+fn default_buffer_ms() -> u64 {
+    140
+}
+fn default_frame_buffer_ms() -> u64 {
+    800
+}
+fn default_opus_quality() -> u8 {
+    10
+}
+fn default_resampling() -> String {
+    "HIGH".into()
+}
+fn default_stuck_ms() -> u64 {
+    10000
+}
+fn default_yt_dlp() -> String {
+    "yt-dlp".into()
+}
+fn default_encryption() -> String {
+    "aead_xchacha20_poly1305_rtpsize".into()
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -135,6 +168,7 @@ impl Default for LavalinkConfig {
             buffer_duration_ms: default_buffer_ms(),
             frame_buffer_duration_ms: default_frame_buffer_ms(),
             opus_encoding_quality: default_opus_quality(),
+            opus_bitrate: default_bitrate(),
             resampling_quality: default_resampling(),
             track_stuck_threshold_ms: default_stuck_ms(),
         }
@@ -184,7 +218,9 @@ impl Config {
         if let Ok(host) = std::env::var("CINDER_HOST") {
             cfg.server.host = host;
         }
-        if let Ok(port) = std::env::var("CINDER_PORT").and_then(|v| v.parse().map_err(|_| std::env::VarError::NotPresent)) {
+        if let Ok(port) = std::env::var("CINDER_PORT")
+            .and_then(|v| v.parse().map_err(|_| std::env::VarError::NotPresent))
+        {
             cfg.server.port = port;
         }
         if let Ok(pw) = std::env::var("CINDER_PASSWORD") {

@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod dave;
 pub mod gateway;
 pub mod udp;
+pub mod worker;
 
 pub use crypto::{
     CryptoError, RtpHeader, VoiceCipher, AEAD_XCHACHA20_POLY1305_RTPSIZE, NONCE_SUFFIX_SIZE,

@@ -45,7 +45,8 @@ pub async fn version() -> impl IntoResponse {
 
 pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (sessions, players, playing) = state.sessions.counts();
-    let body = state.monitor.render_prometheus(sessions, players, playing);
+    let mut body = state.monitor.render_prometheus(sessions, players, playing);
+    body.push_str(&state.sessions.transport_metrics());
     (
         StatusCode::OK,
         [(
@@ -79,7 +80,11 @@ pub async fn reload_config(
     match Config::load(state.config_path.as_deref()) {
         Ok(new_cfg) => {
             *state.config.write().await = new_cfg;
-            (StatusCode::OK, Json(serde_json::json!({ "reloaded": true }))).into_response()
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "reloaded": true })),
+            )
+                .into_response()
         }
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -109,10 +114,7 @@ pub struct LyricsQuery {
     pub artist: String,
 }
 
-pub async fn lyrics(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<LyricsQuery>,
-) -> Response {
+pub async fn lyrics(State(state): State<Arc<AppState>>, Query(q): Query<LyricsQuery>) -> Response {
     if q.track.trim().is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -145,21 +147,10 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     source_managers.push("deezer".to_string());
     source_managers.push("lyrics".to_string());
 
-    let filters = vec![
-        "volume",
-        "equalizer",
-        "karaoke",
-        "timescale",
-        "tremolo",
-        "vibrato",
-        "rotation",
-        "distortion",
-        "channelMix",
-        "lowPass",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let filters = vec!["volume", "equalizer"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
 
     Json(InfoResponse {
         version: VersionInfo {
@@ -312,6 +303,53 @@ pub struct UpdatePlayerQuery {
     pub no_replace: bool,
 }
 
+// Striped locks keep PATCH/DELETE ordered across async resolver and command dispatch.
+fn player_lock(sid: &str, gid: &str) -> &'static tokio::sync::Mutex<()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static LOCKS: [tokio::sync::Mutex<()>; 1024] =
+        [const { tokio::sync::Mutex::const_new(()) }; 1024];
+    let mut h = DefaultHasher::new();
+    (sid, gid).hash(&mut h);
+    &LOCKS[h.finish() as usize % LOCKS.len()]
+}
+fn validate_update(req: &UpdatePlayerRequest) -> Result<(), &'static str> {
+    if let Some(v) = &req.voice {
+        if v.endpoint.trim().is_empty()
+            || v.session_id.trim().is_empty()
+            || v.token.trim().is_empty()
+            || v.channel_id
+                .as_deref()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_none_or(|n| n == 0)
+        {
+            return Err("Voice update requires endpoint, token, sessionId and channelId");
+        }
+    }
+    if req.end_time == Some(Some(0)) {
+        return Err("endTime must be positive");
+    }
+    if req.volume.is_some_and(|v| v > 1000) {
+        return Err("volume must be in 0..1000");
+    }
+    if let Some(f) = &req.filters {
+        let mut others = f.clone();
+        others.equalizer = None;
+        others.volume = None;
+        if others != Default::default() {
+            return Err("Unsupported audio effect. Supported filters are volume and equalizer");
+        }
+        if f.volume.is_some_and(|v| !(0.0..=5.0).contains(&v))
+            || f.equalizer
+                .iter()
+                .flatten()
+                .any(|b| b.band >= 15 || !(-0.25..=1.0).contains(&b.gain))
+        {
+            return Err("Invalid volume or equalizer band");
+        }
+    }
+    Ok(())
+}
+
 pub async fn update_player(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
@@ -319,10 +357,13 @@ pub async fn update_player(
     Json(req): Json<UpdatePlayerRequest>,
 ) -> Response {
     let path = format!("/v4/sessions/{}/players/{}", session_id, guild_id);
+    let _guard = player_lock(&session_id, &guild_id).lock().await;
     if !state.sessions.has_session(&session_id) {
         return json_error(StatusCode::NOT_FOUND, &path, "Session not found");
     }
-
+    if let Err(msg) = validate_update(&req) {
+        return json_error(StatusCode::BAD_REQUEST, &path, msg);
+    }
     let resolved_track: Option<Option<Track>> = if let Some(ref track_req) = req.track {
         if track_req.encoded.is_some() && track_req.identifier.is_some() {
             return json_error(
@@ -398,14 +439,123 @@ pub async fn update_player(
         None
     };
 
-    match state.sessions.upsert_and_update_player(
+    let current = state.sessions.get_player(&session_id, &guild_id);
+    let target = resolved_track
+        .as_ref()
+        .and_then(|v| v.as_ref())
+        .or_else(|| current.as_ref()?.track.as_ref());
+    if let Some(track) = target {
+        let pos = req.position.unwrap_or_else(|| {
+            if resolved_track.is_some() {
+                0
+            } else {
+                current.as_ref().map_or(0, |p| p.state.position)
+            }
+        });
+        if req.position.is_some()
+            && pos > 0
+            && (!track.info.is_seekable || (track.info.length > 0 && pos >= track.info.length))
+        {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &path,
+                "Invalid seek for this track",
+            );
+        }
+        if req.end_time.flatten().is_some_and(|end| end <= pos) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &path,
+                "endTime must follow position",
+            );
+        }
+    }
+    let stop = matches!(resolved_track, Some(None));
+    match state.sessions.update_with_playback(
         &session_id,
         &guild_id,
         &req,
         query.no_replace,
         resolved_track,
     ) {
-        Ok(player) => (StatusCode::OK, Json(player)).into_response(),
+        Ok((player, restart)) => {
+            let mut spawned = false;
+            let key = (session_id.clone(), guild_id.clone());
+
+            // 1. Spawn / reconnect real Discord Voice Gateway v8 worker when voice state arrives.
+            if req.voice.is_some() || restart {
+                let voice = &player.voice;
+                if !voice.token.is_empty()
+                    && !voice.endpoint.is_empty()
+                    && !voice.session_id.is_empty()
+                {
+                    if let Some(user_id) = state.sessions.session_user_id(&session_id) {
+                        let params = crate::voice::worker::VoiceConnectParams {
+                            channel_id: voice.channel_id.clone(),
+                            guild_id: guild_id.clone(),
+                            user_id,
+                            session_id: voice.session_id.clone(),
+                            token: voice.token.clone(),
+                            endpoint: voice.endpoint.clone(),
+                        };
+                        let needs_spawn = state
+                            .voice_workers
+                            .get(&key)
+                            .map(|w| w.tx.is_closed() || w.params != params)
+                            .unwrap_or(true);
+                        if needs_spawn {
+                            if let Some((_, old)) = state.voice_workers.remove(&key) {
+                                let _ = old
+                                    .tx
+                                    .try_send(crate::voice::worker::VoiceCommand::Shutdown);
+                            }
+                            let fb = crate::session::manager::Feedback {
+                                sessions: state.sessions.clone(),
+                                sid: session_id.clone(),
+                                gid: guild_id.clone(),
+                                worker: state.sessions.bind_worker(&session_id, &guild_id),
+                                generation: 0,
+                            };
+                            let handle = crate::voice::worker::VoiceWorkerHandle::spawn(
+                                params,
+                                fb,
+                                state.config.read().await.clone(),
+                            );
+                            state.voice_workers.insert(key.clone(), handle);
+                            spawned = true;
+                        }
+                    }
+                }
+            }
+
+            // A voice-only PATCH may arrive after a track or replace a dead worker.
+            if let Some(worker) = state.voice_workers.get(&key).map(|w| w.tx.clone()) {
+                use crate::voice::worker::VoiceCommand;
+                if spawned || restart || req.volume.is_some() || req.filters.is_some() {
+                    let _ = worker.send(VoiceCommand::mix(&player)).await;
+                }
+                let command = VoiceCommand::for_update(
+                    &state.http,
+                    &player,
+                    spawned || restart,
+                    stop,
+                    req.paused,
+                );
+                if let Some(mut command) = command {
+                    if let VoiceCommand::Play { generation, .. } = &mut command {
+                        *generation = state
+                            .sessions
+                            .generation(&session_id, &guild_id)
+                            .unwrap_or_default();
+                    }
+                    if worker.send(command).await.is_err() {
+                        tracing::warn!(%guild_id, "voice worker closed before player update");
+                    }
+                }
+            }
+
+            (StatusCode::OK, Json(player)).into_response()
+        }
         Err(SessionError::SessionNotFound) => {
             json_error(StatusCode::NOT_FOUND, &path, "Session not found")
         }
@@ -422,6 +572,15 @@ pub async fn destroy_player(
     Path((session_id, guild_id)): Path<(String, String)>,
 ) -> Response {
     let path = format!("/v4/sessions/{}/players/{}", session_id, guild_id);
+    let _guard = player_lock(&session_id, &guild_id).lock().await;
+    if let Some((_, worker)) = state
+        .voice_workers
+        .remove(&(session_id.clone(), guild_id.clone()))
+    {
+        let _ = worker
+            .tx
+            .try_send(crate::voice::worker::VoiceCommand::Shutdown);
+    }
     match state.sessions.destroy_player(&session_id, &guild_id) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(SessionError::SessionNotFound) => {

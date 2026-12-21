@@ -23,6 +23,10 @@ pub struct Player {
     pub position: u64,
     pub end_time: Option<u64>,
     pub last_updated: Instant,
+    pub generation: u64,
+    pub worker_id: u64,
+    pub started: bool,
+    pub sending: bool,
     pub connected: bool,
     pub ping: i64,
     #[allow(dead_code)]
@@ -43,6 +47,10 @@ impl Player {
             position: 0,
             end_time: None,
             last_updated: Instant::now(),
+            generation: 0,
+            worker_id: 0,
+            started: false,
+            sending: false,
             connected: false,
             ping: -1,
             active_preset: None,
@@ -61,30 +69,11 @@ impl Player {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.track.is_some() && !self.paused
+        self.track.is_some() && self.sending && self.connected && !self.paused
     }
 
-    /// Computes the live playback position in milliseconds.
     pub fn current_position(&self) -> u64 {
-        let Some(ref track) = self.track else {
-            return 0;
-        };
-        if self.paused {
-            return self.position;
-        }
-        let elapsed_ms = self.last_updated.elapsed().as_millis() as u64;
-        let pos = self.position.saturating_add(elapsed_ms);
-
-        let limit = match (self.end_time, track.info.is_stream, track.info.length) {
-            (Some(end), _, _) => Some(end),
-            (None, false, len) if len > 0 => Some(len),
-            _ => None,
-        };
-
-        match limit {
-            Some(max) => pos.min(max),
-            None => pos,
-        }
+        self.position
     }
 
     pub fn to_state(&self) -> PlayerState {
@@ -144,6 +133,8 @@ impl Player {
                                 reason: TrackEndReason::Stopped,
                             }));
                     }
+                    self.started = false;
+                    self.sending = false;
                     self.position = 0;
                     self.end_time = None;
                 }
@@ -152,23 +143,20 @@ impl Player {
                         // Do not replace currently playing track.
                     } else {
                         if let Some(old) = self.track.replace(new_track.clone()) {
-                            outcome
-                                .events
-                                .push(OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
+                            outcome.events.push(OutgoingMessage::Event(
+                                PlayerEvent::TrackEndEvent {
                                     guild_id: self.guild_id.clone(),
                                     track: old,
                                     reason: TrackEndReason::Replaced,
-                                }));
+                                },
+                            ));
                         }
                         self.position = req.position.unwrap_or(0);
                         self.end_time = req.end_time.flatten();
                         self.last_updated = Instant::now();
-                        outcome
-                            .events
-                            .push(OutgoingMessage::Event(PlayerEvent::TrackStartEvent {
-                                guild_id: self.guild_id.clone(),
-                                track: new_track,
-                            }));
+                        self.started = false;
+                        self.sending = false;
+                        self.paused = req.paused.unwrap_or(false);
                     }
                 }
             }
@@ -196,11 +184,12 @@ impl Player {
         }
 
         if let Some(ref voice) = req.voice {
+            if self.voice != *voice {
+                self.connected = false;
+                self.sending = false;
+                self.ping = -1;
+            }
             self.voice = voice.clone();
-            // Mark voice connected when token, endpoint, and session_id are present.
-            self.connected = !voice.token.is_empty()
-                && !voice.endpoint.is_empty()
-                && !voice.session_id.is_empty();
         }
 
         outcome.events.push(OutgoingMessage::PlayerUpdate {
@@ -228,43 +217,5 @@ impl Player {
                 reason: TrackEndReason::Stopped,
             })
         })
-    }
-
-    /// Checks whether the current track has reached its `end_time` or `length`.
-    /// If finished, clears the track and returns `TrackEndEvent(Finished)` + `PlayerUpdate`.
-    pub fn check_finished(&mut self) -> Option<Vec<OutgoingMessage>> {
-        let track = self.track.as_ref()?;
-        if self.paused {
-            return None;
-        }
-
-        let limit = match (self.end_time, track.info.is_stream, track.info.length) {
-            (Some(end), _, _) => end,
-            (None, false, len) if len > 0 => len,
-            _ => return None,
-        };
-
-        let elapsed_ms = self.last_updated.elapsed().as_millis() as u64;
-        let raw_pos = self.position.saturating_add(elapsed_ms);
-        if raw_pos < limit {
-            return None;
-        }
-
-        let finished_track = self.track.take()?;
-        self.position = 0;
-        self.end_time = None;
-        self.last_updated = Instant::now();
-
-        Some(vec![
-            OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
-                guild_id: self.guild_id.clone(),
-                track: finished_track,
-                reason: TrackEndReason::Finished,
-            }),
-            OutgoingMessage::PlayerUpdate {
-                guild_id: self.guild_id.clone(),
-                state: self.to_state(),
-            },
-        ])
     }
 }

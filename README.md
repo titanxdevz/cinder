@@ -5,13 +5,13 @@ Fast, low-memory Lavalink v4-compatible audio server written in Rust.
 ## Status & Scope
 
 - Implements the Lavalink v4 REST and WebSocket protocol, binary track codec (v1/v2/v3), session resuming, Prometheus metrics, and player state management.
-- Audio decoding uses `ffmpeg` as a subprocess; YouTube resolution uses `yt-dlp` when available on `PATH` (or configured via `sources.yt_dlp_path`).
+- Native audio uses Symphonia for demuxing and decoding, Rubato for rate conversion and libopus for Discord audio. Compatible 20 ms Opus packets can pass through unchanged.
 - Voice networking includes Discord Voice Gateway v8 payloads, UDP IP discovery, RTP header construction, and `aead_xchacha20_poly1305_rtpsize` packet sealing.
 - DAVE E2EE is currently a structured protocol state machine boundary (`src/voice/dave.rs`); full MLS key exchange is not yet wired in.
 
 ## Build & Run
 
-Requires Rust (2021 edition). Runtime requires `ffmpeg` for audio decoding and optionally `yt-dlp` for YouTube lookup.
+Requires a current Rust toolchain, pkg-config and libopus development headers. Install libopus0 at runtime on Debian.
 
 ```bash
 cargo build --release
@@ -74,7 +74,7 @@ Environment variable overrides (take precedence over file values):
 
 ## Docker
 
-Multi-stage image (`rust:1-slim` builder -> `debian:bookworm-slim` runtime with `ffmpeg` and `ca-certificates`, running as non-root user `cinder`):
+Multi-stage image (`rust:1-slim` builder -> `debian:bookworm-slim` runtime with `libopus0` and `ca-certificates`, running as non-root user `cinder`):
 
 ```bash
 docker build -t cinder:local .
@@ -119,7 +119,7 @@ Authenticated endpoints require `Authorization: <server.password>`. Missing or i
 
 ## v0.2 Features
 
-- **`cinder doctor`**: CLI diagnostics command to check runtime environment, tools (`ffmpeg`, `yt-dlp`), and configuration.
+- **`cinder doctor`**: CLI diagnostics command to check runtime environment, native audio libraries, and configuration.
 - **`GET /v4/health`**: Unauthenticated liveness probe returning `{"status":"ok","version":"4.0.8","uptimeMs":...}`.
 - **`GET /v4/presets`**: Authenticated endpoint returning built-in audio filter presets.
 - **`POST /v4/config/reload`**: Admin-authenticated hot reload that re-reads the config file and swaps it safely via `RwLock<Config>` without restarting.

@@ -34,7 +34,7 @@ const EQ_MAX_GAIN: f32 = 1.0;
 /// Scale converting Lavalink gain units (`0.25` ≈ +6 dB) to decibels.
 const EQ_GAIN_TO_DB: f32 = 24.0;
 /// Maximum allowed linear volume multiplier.
-const MAX_VOLUME: f32 = 5.0;
+const MAX_VOLUME: f32 = 50.0;
 /// Safe bounds for combined resampling ratio.
 const MIN_RESAMPLE_RATIO: f32 = 0.1;
 const MAX_RESAMPLE_RATIO: f32 = 8.0;
@@ -244,7 +244,15 @@ impl DspProcessor {
 
     /// Processes an interleaved stereo 48 kHz `Vec<f32>` buffer through:
     /// volume scaling -> 15-band EQ -> timescale resampling -> hard clamp `[-1.0, 1.0]`.
-    pub fn process(&mut self, mut samples: Vec<f32>) -> Vec<f32> {
+    pub fn process(&mut self, samples: Vec<f32>) -> Vec<f32> {
+        let mut output = self.mix_unclipped(samples);
+        for sample in &mut output {
+            *sample = sample.clamp(-1., 1.)
+        }
+        output
+    }
+
+    pub fn mix_unclipped(&mut self, mut samples: Vec<f32>) -> Vec<f32> {
         if samples.is_empty() {
             return samples;
         }
@@ -283,15 +291,11 @@ impl DspProcessor {
             }
         }
 
-        let mut output = if self.config.timescale.is_identity() {
+        let output = if self.config.timescale.is_identity() {
             samples
         } else {
             resample_stereo_linear(&samples, self.config.timescale.effective_ratio())
         };
-
-        for s in &mut output {
-            *s = s.clamp(-1.0, 1.0);
-        }
 
         output
     }
@@ -323,7 +327,12 @@ fn coeff_for_band(band: usize, gain: f32) -> BiquadCoeffs {
     if gain.abs() < EQ_BYPASS_EPS {
         BiquadCoeffs::bypass()
     } else {
-        BiquadCoeffs::peaking(SAMPLE_RATE as f32, EQ_FREQUENCIES[band], EQ_Q, gain * EQ_GAIN_TO_DB)
+        BiquadCoeffs::peaking(
+            SAMPLE_RATE as f32,
+            EQ_FREQUENCIES[band],
+            EQ_Q,
+            gain * EQ_GAIN_TO_DB,
+        )
     }
 }
 

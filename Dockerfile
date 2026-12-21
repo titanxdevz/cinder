@@ -1,6 +1,7 @@
 FROM rust:1-slim AS builder
 
 WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libopus-dev cmake && rm -rf /var/lib/apt/lists/*
 
 # Cache dependency compilation
 COPY Cargo.toml Cargo.lock* ./
@@ -18,7 +19,7 @@ RUN touch src/lib.rs src/main.rs \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && apt-get install -y --no-install-recommends libopus0 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system cinder \
     && useradd --system --gid cinder --home-dir /app --shell /usr/sbin/nologin cinder
