@@ -182,6 +182,8 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<crate::protocol::
 
 #[derive(Debug, Deserialize)]
 pub struct LoadTracksQuery {
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
     pub identifier: String,
 }
 
@@ -190,6 +192,21 @@ pub async fn load_tracks(
     Query(query): Query<LoadTracksQuery>,
 ) -> Json<LoadResult> {
     let cfg = state.config.read().await.clone();
+    if cfg.sources.youtube && (query.offset.is_some() || query.limit.is_some()) {
+        if let crate::sources::IdentifierKind::YouTubeUrl(url) =
+            crate::sources::classify_identifier(&query.identifier)
+        {
+            return Json(
+                crate::sources::youtube::load_window(
+                    &state.http,
+                    &url,
+                    query.offset.unwrap_or(0),
+                    query.limit.unwrap_or(50).clamp(1, 100),
+                )
+                .await,
+            );
+        }
+    }
     let result = crate::sources::load_tracks(&state.http, &cfg, &query.identifier).await;
     Json(result)
 }
@@ -483,7 +500,14 @@ pub async fn update_player(
             let key = (session_id.clone(), guild_id.clone());
 
             // 1. Spawn / reconnect real Discord Voice Gateway v8 worker when voice state arrives.
-            if req.voice.is_some() || restart {
+            if req.voice.is_some()
+                || restart
+                || (player.track.is_some()
+                    && state
+                        .voice_workers
+                        .get(&key)
+                        .is_some_and(|w| w.tx.is_closed()))
+            {
                 let voice = &player.voice;
                 if !voice.token.is_empty()
                     && !voice.endpoint.is_empty()
@@ -605,4 +629,61 @@ pub async fn routeplanner_free_address() -> StatusCode {
 
 pub async fn routeplanner_free_all() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+pub async fn queue_next(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthIdentity>,
+    Path((sid, gid)): Path<(String, String)>,
+    Json(encoded): Json<Option<String>>,
+) -> StatusCode {
+    if !auth.is_admin {
+        return StatusCode::FORBIDDEN;
+    }
+    let _guard = player_lock(&sid, &gid).lock().await;
+    let Some(generation) = state.sessions.generation(&sid, &gid) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Some(tx) = state
+        .voice_workers
+        .get(&(sid.clone(), gid.clone()))
+        .map(|w| w.tx.clone())
+    else {
+        return StatusCode::CONFLICT;
+    };
+    let next = if let Some(encoded) = encoded {
+        let Ok(info) = decode_track(&encoded) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if info.is_stream
+            || !matches!(
+                info.source_name.as_str(),
+                "youtube" | "youtubemusic" | "spotify" | "deezer" | "jiosaavn" | "soundcloud"
+            )
+        {
+            return StatusCode::BAD_REQUEST;
+        }
+        let cfg = state.config.read().await;
+        if !cfg.sources.youtube {
+            return StatusCode::FORBIDDEN;
+        }
+        let Some(current) = state.sessions.get_player(&sid, &gid).and_then(|p| p.track) else {
+            return StatusCode::CONFLICT;
+        };
+        if current.info.is_stream || current.info.length == 0 {
+            return StatusCode::CONFLICT;
+        }
+        Some(Box::new(Track {
+            encoded,
+            info,
+            plugin_info: Default::default(),
+            user_data: Default::default(),
+        }))
+    } else {
+        None
+    };
+    match tx.try_send(crate::voice::worker::VoiceCommand::Queue(generation, next)) {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }

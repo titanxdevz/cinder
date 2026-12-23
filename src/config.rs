@@ -40,6 +40,8 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LavalinkConfig {
+    #[serde(default)]
+    pub normalize_volume: bool,
     #[serde(default = "default_session_timeout")]
     pub session_timeout_secs: u64,
     #[serde(default = "default_stats_interval")]
@@ -165,6 +167,7 @@ impl Default for LavalinkConfig {
             session_timeout_secs: default_session_timeout(),
             stats_interval_secs: default_stats_interval(),
             max_players_per_session: default_max_players(),
+            normalize_volume: false,
             buffer_duration_ms: default_buffer_ms(),
             frame_buffer_duration_ms: default_frame_buffer_ms(),
             opus_encoding_quality: default_opus_quality(),

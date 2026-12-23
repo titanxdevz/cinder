@@ -131,6 +131,12 @@ impl SystemMonitor {
         let _ = writeln!(out, "# TYPE cinder_cpu_usage_percent gauge");
         let _ = writeln!(out, "cinder_cpu_usage_percent {:.2}", cpu_pct);
 
+        for (metric, count) in ["opens", "profile_failures", "url_refreshes"]
+            .into_iter()
+            .zip(crate::sources::youtube::counters())
+        {
+            let _=writeln!(out,"# TYPE cinder_youtube_{metric}_total counter\ncinder_youtube_{metric}_total {count}");
+        }
         out
     }
 }

@@ -135,6 +135,14 @@ fn target(input: &str) -> Option<Target> {
 }
 
 pub async fn load_url(client: &Client, _cfg: &Config, url: &str) -> LoadResult {
+    load_window(client, url, 0, usize::MAX).await
+}
+pub(crate) async fn load_window(
+    client: &Client,
+    url: &str,
+    offset: usize,
+    count: usize,
+) -> LoadResult {
     match target(url) {
         Some(Target::Playlist(id)) if id.strip_prefix("RD").is_some_and(is_video_id) => {
             let video = &id[2..];
@@ -158,7 +166,7 @@ pub async fn load_url(client: &Client, _cfg: &Config, url: &str) -> LoadResult {
         )
         .await
         {
-            Ok(data) => parse_collection(&data, true).unwrap_or_else(|e| e),
+            Ok(data) => parse_window(&data, true, offset, count).unwrap_or_else(|e| e),
             Err(e) => failure(e),
         },
         Some(Target::Video(id)) => {
@@ -230,47 +238,98 @@ pub async fn open_with(
 ) -> anyhow::Result<crate::audio::AudioPipeline> {
     use crate::audio::{AudioPipeline, PipelineConfig};
     anyhow::ensure!(is_video_id(id), "invalid video ID");
-    for profile in [
+    use futures_util::{stream, StreamExt};
+    let attempts = stream::iter([
         Profile::Producer,
         Profile::AndroidVr,
         Profile::Ios,
         Profile::Web,
-    ] {
+    ])
+    .enumerate()
+    .map(|(index, profile)| async move {
+        if index != 0 {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
         let attempt = async {
-            let data = request(
-                client,
-                "player",
-                profile,
-                json!({"videoId":id,"contentCheckOk":true,"racyCheckOk":true}),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("player request failed"))?;
-            let url = ranked_audio(&data, passthrough)
-                .ok_or_else(|| anyhow::anyhow!("no direct audio format"))?;
-            let mut config = PipelineConfig::new(url).with_start_position_ms(start_ms);
-            config.settings = settings.clone();
-            config.user_agent = Some(client_info(profile).1.into());
-            Ok::<_, anyhow::Error>(AudioPipeline::open(config).await?)
-        };
-        match tokio::time::timeout(Duration::from_secs(7), attempt).await {
-            Ok(Ok(pipeline)) => {
-                tracing::info!(?profile, "YouTube audio decoded");
-                return Ok(pipeline);
+            let mut tried = std::collections::HashSet::new();
+            for refresh in 0..2 {
+                let data = request(
+                    client,
+                    "player",
+                    profile,
+                    json!({"videoId":id,"contentCheckOk":true,"racyCheckOk":true}),
+                )
+                .await
+                .map_err(|_| "player request failed")?;
+                let urls = ranked_urls(&data, passthrough);
+                if urls.is_empty() {
+                    return Err("no direct audio format");
+                }
+                let mut expired = false;
+                for url in urls
+                    .into_iter()
+                    .filter(|u| !tried.contains(*u))
+                    .take(3)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                {
+                    tried.insert(url.clone());
+                    let mut config = PipelineConfig::new(url).with_start_position_ms(start_ms);
+                    config.settings = settings.clone();
+                    config.user_agent = Some(client_info(profile).1.into());
+                    match AudioPipeline::open(config).await {
+                        Ok(p) => return Ok(p),
+                        Err(e) => {
+                            expired |= e.to_string().contains("HTTP 403");
+                        }
+                    }
+                }
+                if !expired || refresh == 1 {
+                    break;
+                }
+                REFRESHES.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(Err(error)) => tracing::warn!(?profile, %error, "YouTube audio candidate failed"),
-            Err(_) => tracing::warn!(?profile, "YouTube audio candidate timed out"),
+            Err("media formats unavailable")
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), attempt)
+            .await
+            .unwrap_or(Err("profile timeout"));
+        (profile, result)
+    })
+    .buffer_unordered(2);
+    futures_util::pin_mut!(attempts);
+    while let Some((profile, result)) = attempts.next().await {
+        match result {
+            Ok(p) => {
+                OPENS.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(?profile, "YouTube audio decoded");
+                return Ok(p);
+            }
+            Err(reason) => {
+                FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(?profile, reason, "YouTube audio candidate failed");
+            }
         }
     }
     anyhow::bail!("no YouTube client produced audio")
 }
+use std::sync::atomic::{AtomicU64, Ordering};
+static OPENS: AtomicU64 = AtomicU64::new(0);
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+static REFRESHES: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn counters() -> [u64; 3] {
+    [&OPENS, &FAILURES, &REFRESHES].map(|v| v.load(Ordering::Relaxed))
+}
 
 #[cfg(test)]
 fn best_audio(data: &Value) -> Option<String> {
-    ranked_audio(data, true)
+    ranked_urls(data, true).first().map(|s| s.to_string())
 }
-fn ranked_audio(data: &Value, passthrough: bool) -> Option<String> {
-    data["streamingData"]["adaptiveFormats"]
-        .as_array()?
+fn ranked_urls(data: &Value, passthrough: bool) -> Vec<&str> {
+    let mut candidates: Vec<_> = data["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
         .iter()
         .filter_map(|f| {
             let url = f["url"].as_str()?;
@@ -287,8 +346,28 @@ fn ranked_audio(data: &Value, passthrough: bool) -> Option<String> {
             let rate = f["bitrate"].as_u64().unwrap_or(0);
             Some((((passthrough && rank == 2) as u8, rate, rank), url))
         })
-        .max_by_key(|(key, _)| *key)
-        .map(|(_, url)| url.to_owned())
+        .collect();
+    candidates.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(_, u)| seen.insert(u).then_some(u))
+        .collect()
+}
+
+#[test]
+fn fallback_order() {
+    let a = json!({"url":"https://a.test","mimeType":"audio/mp4","bitrate":200});
+    let b = json!({"url":"https://b.test","mimeType":"audio/webm; codecs=opus","bitrate":100});
+    let data = json!({"streamingData":{"adaptiveFormats":[a,b,a]}});
+    assert_eq!(
+        ranked_urls(&data, true),
+        ["https://b.test", "https://a.test"]
+    );
+    assert_eq!(
+        ranked_urls(&data, false),
+        ["https://a.test", "https://b.test"]
+    );
 }
 
 fn label(v: &Value) -> Option<String> {
@@ -383,27 +462,46 @@ fn music_info(item: &Value) -> Option<TrackInfo> {
 }
 
 fn collect(v: &Value, key: &str, limit: usize, tracks: &mut Vec<Track>) -> Result<(), LoadResult> {
+    collect_page(v, key, limit, tracks, &mut 0)
+}
+fn collect_page(
+    v: &Value,
+    key: &str,
+    limit: usize,
+    tracks: &mut Vec<Track>,
+    skip: &mut usize,
+) -> Result<(), LoadResult> {
     if tracks.len() >= limit {
         return Ok(());
     }
     match v {
         Value::Array(items) => {
             for item in items {
-                collect(item, key, limit, tracks)?
+                if tracks.len() >= limit {
+                    break;
+                }
+                collect_page(item, key, limit, tracks, skip)?
             }
         }
         Value::Object(map) => {
             for (k, item) in map {
+                if tracks.len() >= limit {
+                    break;
+                }
                 if key == "videoRenderer" && k == "musicResponsiveListItemRenderer" {
                     if let Some(info) = music_info(item) {
                         tracks.push(try_build_track(info)?);
                     }
                 } else if k == key {
                     if let Some(info) = track_info(item) {
+                        if *skip > 0 {
+                            *skip -= 1;
+                            continue;
+                        }
                         tracks.push(try_build_track(info)?)
                     }
                 } else {
-                    collect(item, key, limit, tracks)?
+                    collect_page(item, key, limit, tracks, skip)?
                 }
             }
         }
@@ -424,13 +522,21 @@ fn parse_radio(data: &Value, seed: &str) -> Result<LoadResult, LoadResult> {
 }
 
 fn parse_collection(data: &Value, playlist: bool) -> Result<LoadResult, LoadResult> {
+    parse_window(data, playlist, 0, usize::MAX)
+}
+fn parse_window(
+    data: &Value,
+    playlist: bool,
+    mut offset: usize,
+    count: usize,
+) -> Result<LoadResult, LoadResult> {
     let mut tracks = Vec::new();
     let (key, limit) = if playlist {
         ("playlistVideoRenderer", usize::MAX)
     } else {
         ("videoRenderer", 10)
     };
-    collect(data, key, limit, &mut tracks)?;
+    collect_page(data, key, limit.min(count), &mut tracks, &mut offset)?;
     if tracks.is_empty() {
         return Ok(LoadResult::empty());
     }
@@ -536,6 +642,10 @@ mod tests {
         let LoadResult::Playlist(p) = parse_collection(&data, true).unwrap() else {
             panic!()
         };
+        let LoadResult::Playlist(page) = parse_window(&data, true, 1, 1).unwrap() else {
+            panic!()
+        };
+        assert_eq!(page.tracks, p.tracks[1..]);
         assert_eq!(p.info.name, "Mix");
         assert_eq!(p.tracks.len(), 2);
         assert_eq!(p.tracks[0].info.author, "Artist");

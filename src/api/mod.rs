@@ -129,6 +129,10 @@ pub fn build_router(state: Arc<AppState>, metrics_enabled: bool) -> Router {
         .route("/v4/health", get(routes::health));
     if metrics_enabled {
         public_routes = public_routes.route("/metrics", get(routes::metrics));
+        public_routes = public_routes.route(
+            "/dashboard",
+            get(|| async { axum::response::Html(include_str!("dashboard.html")) }),
+        );
     }
 
     let protected_routes = Router::new()
@@ -138,6 +142,10 @@ pub fn build_router(state: Arc<AppState>, metrics_enabled: bool) -> Router {
         .route("/v4/presets", get(routes::list_presets))
         .route("/v4/lyrics", get(routes::lyrics))
         .route("/v4/config/reload", post(routes::reload_config))
+        .route(
+            "/v4/sessions/{sessionId}/players/{guildId}/next",
+            post(routes::queue_next),
+        )
         .route("/v4/loadtracks", get(routes::load_tracks))
         .route("/v4/decodetrack", get(routes::decode_track_handler))
         .route("/v4/decodetracks", post(routes::decode_tracks_handler))

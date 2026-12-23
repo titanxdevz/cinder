@@ -5,6 +5,8 @@ password = "youshallnotpass"
 metrics_enabled = true
 
 [lavalink]
+# Smooth PCM level changes. Enabling this disables direct Opus forwarding.
+normalize_volume = false
 session_timeout_secs = 60
 stats_interval_secs = 60
 max_players_per_session = 500

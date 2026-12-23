@@ -43,6 +43,7 @@ pub enum VoiceCommand {
         start_ms: u64,
         paused: bool,
     },
+    Queue(u64, Option<Box<crate::protocol::Track>>),
     Pause(bool),
     Mix(DspConfig),
     Stop,
@@ -144,6 +145,7 @@ struct Output {
     previous: Option<DspProcessor>,
     transitioning: bool,
     gain: Option<f32>,
+    level: Option<f32>,
     settings: crate::config::LavalinkConfig,
     last_packet: Option<Vec<u8>>,
 }
@@ -168,6 +170,7 @@ impl Output {
         self.decoder = None;
         self.transitioning = false;
         self.gain = None;
+        self.level = None;
         self.last_packet = None;
         if let Some(m) = self.mix.as_mut() {
             m.reset()
@@ -191,7 +194,9 @@ impl Output {
     }
     fn packet(&mut self, frame: AudioFrame) -> anyhow::Result<Vec<u8>> {
         let mut pcm = match frame {
-            AudioFrame::Opus(bytes) if self.mix.is_none() && !self.transitioning => {
+            AudioFrame::Opus(bytes)
+                if self.mix.is_none() && !self.settings.normalize_volume && !self.transitioning =>
+            {
                 self.decoder = None;
                 self.last_packet = Some(bytes.clone());
                 return Ok(bytes);
@@ -217,6 +222,23 @@ impl Output {
             }
             AudioFrame::Pcm(pcm) => pcm,
         };
+        if self.settings.normalize_volume && !pcm.is_empty() {
+            let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32).sqrt();
+            let prev = self.level.unwrap_or(1.);
+            let target = if rms.is_finite() && rms > 0.005 {
+                (0.14 / rms).clamp(0.25, 2.)
+            } else {
+                prev
+            };
+            let next = prev + (target - prev) * if target < prev { 0.18 } else { 0.02 };
+            let frames = (pcm.len() / 2) as f32;
+            for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+                let g = prev + (next - prev) * (i + 1) as f32 / frames;
+                pair[0] *= g;
+                pair[1] *= g;
+            }
+            self.level = Some(next);
+        }
         let old = self.transitioning.then(|| {
             self.previous
                 .take()
@@ -266,28 +288,7 @@ impl Source {
         let id = match info.source_name.as_str() {
             "youtube" | "youtubemusic" => info.identifier.clone(),
             "spotify" | "deezer" | "jiosaavn" | "soundcloud" => {
-                anyhow::ensure!(
-                    cfg.sources.youtube,
-                    "metadata playback requires a media provider"
-                );
-                let q = format!("{} {} audio", info.author, info.title);
-                let crate::protocol::LoadResult::Search(matches) =
-                    crate::sources::youtube::search(&self.http, cfg, &q, false).await
-                else {
-                    anyhow::bail!("provider lookup failed")
-                };
-                let title = info.title.to_lowercase();
-                matches
-                    .into_iter()
-                    .filter(|t| {
-                        !t.info.is_stream
-                            && t.info.title.to_lowercase().contains(&title)
-                            && (info.length == 0 || t.info.length.abs_diff(info.length) < 15000)
-                    })
-                    .min_by_key(|t| t.info.length.abs_diff(info.length))
-                    .ok_or_else(|| anyhow::anyhow!("no matching media for provider"))?
-                    .info
-                    .identifier
+                crate::sources::matching::resolve(&self.http, cfg, info).await?
             }
             #[cfg(test)]
             "test-fixture" => {
@@ -326,11 +327,21 @@ async fn run_voice_worker(
         "connecting to Discord Voice Gateway v8"
     );
 
-    let (ws_stream, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(&ws_url),
-    )
-    .await??;
+    let connect = || {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+    };
+    let (ws_stream, _) = match connect().await {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Io(_))) | Err(_) if !cmd_rx.is_closed() => {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            connect().await??
+        }
+        Ok(Err(e)) => return Err(e.into()),
+        Err(e) => return Err(e.into()),
+    };
     drive_gateway(params, cmd_rx, fb, cfg, ws_stream).await
 }
 
@@ -380,6 +391,10 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // Keep resolution inside select so stop/skip cancel stale requests.
     let cfg = std::sync::Arc::new(cfg);
     let mut source: Option<Source> = None;
+    let mut queued: Option<Box<crate::protocol::Track>> = None;
+    let mut preload: Resolution = Box::pin(std::future::pending());
+    let mut prepared: Option<AudioPipeline> = None;
+    let mut loading = false;
     let mut retried = false;
     let mut ready = false;
     let handshake = Instant::now();
@@ -387,6 +402,7 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut maintenance = tokio::time::interval(Duration::from_millis(100));
     let mut last_progress = Instant::now();
     let mut rebuffer = 0;
+    let mut starvation = 0usize;
     let mut send_errors = 0u32;
     let mut last_send: Option<Instant> = None;
     let mut suspended = false;
@@ -402,6 +418,39 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut pacer = FramePacer::new();
 
     loop {
+        if source.is_none() && (queued.is_some() || loading) {
+            queued = None;
+            prepared = None;
+            loading = false;
+            preload = Box::pin(std::future::pending());
+        }
+        if let (Some(next), Some(current), Some(pipe)) = (&queued, &source, &pipeline) {
+            if let Some((pos, end)) = fb.position() {
+                let boundary = end.unwrap_or(current.track.length);
+                let done = (pipe.closed() && pipe.buffered() == 0) || end.is_some_and(|e| pos >= e);
+                if !paused && !loading && boundary > 0 && boundary.saturating_sub(pos) <= 8000 {
+                    let mut src = current.clone();
+                    src.track = next.info.clone();
+                    preload = src.open(0);
+                    loading = true;
+                }
+                if done && !paused && prepared.is_some() {
+                    let mut src = current.clone();
+                    src.track = next.info.clone();
+                    if fb.advance(*queued.take().unwrap()) {
+                        source = Some(src);
+                        pipeline = prepared.take();
+                        output.reset();
+                        retried = false;
+                        rebuffer = 0;
+                        starvation = 0;
+                        first_packet = true;
+                        last_progress = Instant::now();
+                    }
+                    loading = false;
+                }
+            }
+        }
         if !ready && cipher.is_some() && dave.can_send() {
             ready = true;
             fb.ready();
@@ -464,17 +513,30 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
             }
 
+            (result,_) = &mut preload => {
+                preload=Box::pin(std::future::pending());
+                match result{
+                    Ok(p)=>prepared=Some(p),
+                    Err(_)=>{queued=None;loading=false;warn!("queued track preload failed");}
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(VoiceCommand::Queue(generation,next))=>{
+                        if generation==fb.generation{
+                            queued=next;prepared=None;loading=false;preload=Box::pin(std::future::pending());
+                        }
+                    }
                     Some(VoiceCommand::Play { http, track, generation,start_ms, paused: initial_pause }) => {
+                        queued=None;prepared=None;loading=false;preload=Box::pin(std::future::pending());
                         pipeline=None;output.reset();fb.generation=generation;
-                        paused=initial_pause;pause_since=Instant::now();suspended=false;retried=false;rebuffer=0;first_packet=true;
-                        let next=Source{http,track,config:cfg.clone(),direct:output.mix.is_none()};
+                        paused=initial_pause;pause_since=Instant::now();suspended=false;retried=false;rebuffer=0;first_packet=true;starvation=0;last_send=None;
+                        let next=Source{http,track,config:cfg.clone(),direct:output.mix.is_none() && !cfg.lavalink.normalize_volume};
                         resolution=next.open(start_ms);source=Some(next);
                     }
                     Some(VoiceCommand::Mix(config)) => output.set_mix(config),
                     Some(VoiceCommand::Pause(p)) => {
-                        paused=p;last_progress=Instant::now();pause_since=last_progress;
+                        paused=p;last_send=None;last_progress=Instant::now();pause_since=last_progress;
                         if !p && suspended{
                             if let (Some(src),Some((pos,_)))=(&source,fb.position()){resolution=src.open(pos);}
                             suspended=false;
@@ -502,7 +564,15 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         info!(guild_id = %params.guild_id, start_ms, paused, "starting audio pipeline");
                         pipeline = Some(p);last_progress=Instant::now();rebuffer=0;
                     }
-                    Err(err)=>{error!(guild_id=%params.guild_id,error=%err,"audio startup failed");source=None;fb.finish(PlaybackEnd::Failed("No playable audio from source"));},
+                    Err(err)=>{error!(guild_id=%params.guild_id,error=%err,"audio startup failed");source=None;
+                        let reason=match err.to_string().as_str(){
+                            "audio startup deadline"=>"Audio startup timed out",
+                            "no YouTube client produced audio"=>"YouTube audio unavailable",
+                            "no matching media for provider"=>"No matching provider track",
+                            "provider lookup failed"=>"Provider search failed",
+                            _=>"No playable audio from source"
+                        };
+                        fb.finish(PlaybackEnd::Failed(reason));},
                 }
             }
 
@@ -655,7 +725,7 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     if end.is_some_and(|t|position>=t){pipeline=None;source=None;fb.finish(PlaybackEnd::Finished);continue}
                     // Do not wait for network I/O inside the heartbeat loop.
                     let Some(frame) = pipe.next_frame().now_or_never() else {
-                        pacer.mark_nulled();fb.missed();fb.buffering();rebuffer=(cfg.lavalink.buffer_duration_ms/20).clamp(3,10) as usize;
+                        pacer.mark_nulled();fb.missed();fb.buffering();starvation=(starvation+2).min(7);rebuffer=(3+starvation).min((cfg.lavalink.buffer_duration_ms/20).clamp(3,10) as usize);last_send=None;
                         continue;
                     };
                     match frame {
@@ -689,7 +759,7 @@ async fn drive_gateway<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                         }
                                         let now=Instant::now();
                                         if let Some(prev)=last_send{fb.sessions.record_gap(now.duration_since(prev));}
-                                        last_send=Some(now);send_errors=0;
+                                        if now.duration_since(last_progress)<Duration::from_millis(40) && rtp_seq%100==0 {starvation=starvation.saturating_sub(1);}last_send=Some(now);send_errors=0;
                                         pacer.mark_sent(jitter);fb.sent();last_progress=now;
                                     } else {
                                         send_errors+=1;fb.sessions.send_error();
@@ -964,6 +1034,17 @@ mod tests {
         assert!(output.encoder.is_some() && output.decoder.is_some());
     }
 
+    #[test]
+    fn normalization_preserves_silence_and_resets_gain() {
+        let mut out = Output::default();
+        out.settings.normalize_volume = true;
+        out.packet(AudioFrame::Pcm(vec![0.; 1920])).unwrap();
+        assert_eq!(out.level, Some(1.));
+        out.packet(AudioFrame::Pcm(vec![0.7; 1920])).unwrap();
+        assert!(out.level.unwrap() < 1.);
+        out.reset();
+        assert_eq!(out.level, None);
+    }
     #[test]
     fn boosted_stereo_is_limited_before_opus() {
         let mut out = Output::default();

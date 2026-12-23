@@ -184,3 +184,13 @@ The implemented Lavalink wire version is reported via `GET /version` (`4.0.8`).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Playback options in 0.2.0
+
+- Set `normalize_volume = true` under `[lavalink]` for gradual RMS gain adjustment before user volume and EQ. This costs an Opus decode/encode when passthrough would otherwise apply. The default is off.
+- To request a handoff, POST a JSON string containing the next encoded track to `/v4/sessions/{sessionId}/players/{guildId}/next` with admin authorization. POST JSON `null` to cancel. One slot per worker accepts non-live YouTube and supported metadata tracks. Use a current track of known length. A seek, stop or replacement clears the slot.
+- HTTP 202 means queued for processing. Preparation begins in the final eight seconds. The worker can continue on the next frame if preparation finishes in time. Watch track events and keep a fallback for late requests or provider failures. Avoid issuing a second play on the previous track's end event. The existing effects crossfade applies to mix changes only.
+- For regular YouTube playlist URLs, append `&offset=0&limit=25` to the loadtracks query with a URL-encoded identifier. This limits track encoding within the returned provider page. Subsequent provider continuation pages are outside this window.
+- Library users can implement `cinder::sources::matching::MatchPlugin` and call `matching::register` once before serving. Custom scoring skips the built-in cache.
+- With metrics enabled, `/dashboard` and `/metrics` are public on the server listener. Restrict access at the reverse proxy. YouTube opens include preloads. Profile failures count individual attempts.
+- The optional [systemd unit](deploy/cinder.service) uses `/usr/local/bin/cinder` and reads credentials from `/etc/cinder/cinder.toml`. Configure a private listener and a strong password. Use a single process manager. A process restart requires clients to re-establish sessions.

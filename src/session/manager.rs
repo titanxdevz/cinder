@@ -535,6 +535,28 @@ impl Feedback {
             }
         });
     }
+    pub(crate) fn advance(&mut self, next: Track) -> bool {
+        let generation = serial();
+        let advanced = self.update(true, |p, e| {
+            let previous = p.track.replace(next).unwrap();
+            p.position = 0;
+            p.started = false;
+            p.sending = false;
+            p.generation = generation;
+            p.end_time = None;
+            p.last_updated = Instant::now();
+            e.push(OutgoingMessage::Event(PlayerEvent::TrackEndEvent {
+                guild_id: p.guild_id.clone(),
+                track: previous,
+                reason: TrackEndReason::Finished,
+            }));
+        });
+        if advanced {
+            self.generation = generation;
+        }
+        advanced
+    }
+
     pub fn finish(&self, reason: PlaybackEnd) {
         self.update(true, |p, e| {
             let guild_id = p.guild_id.clone();
@@ -624,6 +646,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn queued_transition_rejects_stale_generation() {
+        let mgr = std::sync::Arc::new(SessionManager::new(60, 10));
+        let (sid, _, _, _rx) = mgr.create_or_resume("user".into(), None, None);
+        mgr.upsert_and_update_player(
+            &sid,
+            "g",
+            &Default::default(),
+            false,
+            Some(Some(sample_track(5000, false))),
+        )
+        .unwrap();
+        let mut fb = Feedback {
+            sessions: mgr.clone(),
+            sid: sid.clone(),
+            gid: "g".into(),
+            worker: mgr.bind_worker(&sid, "g"),
+            generation: mgr.generation(&sid, "g").unwrap(),
+        };
+        fb.sent();
+        let mut stale = fb.clone();
+        assert!(fb.advance(sample_track(6000, false)));
+        assert!(!stale.advance(sample_track(1000, false)));
+        assert_eq!(fb.position(), Some((0, None)));
+        assert_eq!(
+            mgr.get_player(&sid, "g")
+                .unwrap()
+                .track
+                .unwrap()
+                .info
+                .length,
+            6000
+        );
+    }
     #[test]
     fn late_voice_join_restores_paused_track_and_position() {
         use crate::voice::worker::VoiceCommand;

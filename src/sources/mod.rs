@@ -2,6 +2,7 @@ pub mod deezer;
 pub mod http;
 pub mod jiosaavn;
 pub mod lyrics;
+pub mod matching;
 pub mod soundcloud;
 pub mod sponsorblock;
 pub mod spotify;

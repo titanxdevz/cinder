@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
 
@@ -10,35 +11,58 @@ permissions:
 
 jobs:
   build-linux-x86_64:
+    if: github.ref_type == 'tag' || github.event.head_commit.message == 'release v0.2.0'
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.2.0' }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Install system audio dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libopus-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libopus-dev pkg-config ffmpeg
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify release
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+
       - name: Build release binary
         run: cargo build --locked --release
+
+      - name: Check runtime and extract release notes
+        run: |
+          ./scripts/smoke-test.sh
+          ./target/release/cinder bench --players 1000 --duration-ms 5000
+          python3 - <<'PYTHON'
+          import os, pathlib, tomllib
+          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
+          assert os.environ['RELEASE_TAG'] == 'v' + version
+          notes = pathlib.Path('CHANGELOG.md').read_text().split('## [' + version + ']', 1)[1]
+          pathlib.Path('notes.md').write_text(notes.split('\n', 1)[1].split('\n## [', 1)[0].strip())
+          PYTHON
 
       - name: Package release archive
         run: |
           mkdir -p dist
           cp target/release/cinder dist/
-          cp cinder.example.toml README.md LICENSE dist/
-          tar -czf "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist .
-          sha256sum "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > "cinder-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256"
+          cp cinder.example.toml README.md CHANGELOG.md LICENSE deploy/cinder.service dist/
+          tar -czf "cinder-${RELEASE_TAG}-linux-x86_64.tar.gz" -C dist .
+          sha256sum "cinder-${RELEASE_TAG}-linux-x86_64.tar.gz" > "cinder-${RELEASE_TAG}-linux-x86_64.tar.gz.sha256"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          body_path: notes.md
+          fail_on_unmatched_files: true
           files: |
-            cinder-${{ github.ref_name }}-linux-x86_64.tar.gz
-            cinder-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+            cinder-${{ env.RELEASE_TAG }}-linux-x86_64.tar.gz
+            cinder-${{ env.RELEASE_TAG }}-linux-x86_64.tar.gz.sha256

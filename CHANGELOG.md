@@ -2,6 +2,19 @@
 
 All notable changes to **Cinder** are documented in this file.
 
+## [0.2.0] - 2026-12-23
+
+### Playback
+- Stagger two YouTube profiles at a time. Try up to three distinct ranked formats per response and request fresh metadata once after a media 403.
+- Adjust rebuffer depth after starvation. Retry transient voice connection failures once and recreate a closed worker on the next player update.
+- Add optional RMS volume normalization and one-track preloading for a continuous handoff when the next pipeline is ready.
+- Report startup deadlines, missing provider matches and unavailable YouTube audio separately.
+
+### Sources and operations
+- Rank provider matches by artist, title, version and duration. Cache up to 256 video IDs for five minutes and support a custom Rust match scorer.
+- Encode only the requested window of regular YouTube playlists with optional offset and limit parameters.
+- Add a live metrics dashboard, YouTube counters, a systemd service template and release checks for loopback playback, HTTP smoke tests and 1,000 simulated players.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

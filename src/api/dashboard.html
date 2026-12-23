@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Cinder · Audio monitor</title>
+<style>
+body{background:#101418;color:#f6f4ef;font:16px system-ui;margin:auto;padding:7vw;max-width:940px}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap}h1{letter-spacing:-.05em}
+strong{font-size:34px;display:block;font-variant-numeric:tabular-nums;color:#faf7f2}
+p,output{color:#85ead1}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1px;background:#343b43}
+section{padding:24px;background:#191f25;color:#adb9c4}svg{width:100%;background:repeating-linear-gradient(#28313a 0 1px,transparent 1px 25%)}small{color:#adb9c4}
+</style>
+<header><h1>Cinder / Audio monitor</h1><output role="status">Connecting…</output></header>
+<p>Playing now · last 60 samples</p><svg viewBox="0 0 900 140" aria-label="Active playback history"><polyline stroke="#85ead1" stroke-width="3" fill="none"/></svg>
+<main></main><p><small>Counters accumulate since startup. A failed profile can still lead to successful playback.</small></p>
+<script>
+const labels={playing_players_total:"Playing",players_total:"Players",sessions_total:"Sessions",cpu_usage_percent:"Host CPU %",youtube_opens_total:"YouTube opens",youtube_profile_failures_total:"Profile failures",youtube_url_refreshes_total:"URL refreshes",audio_gaps_40ms_total:"Gaps over 40 ms",audio_udp_errors_total:"UDP errors"};
+const samples=[],statusLine=document.querySelector("output");
+async function refresh(){
+try{
+ const response=await fetch("/metrics",{cache:"no-store",signal:AbortSignal.timeout(4500)});
+ if(!response.ok)throw Error();
+ const data=Object.fromEntries((await response.text()).split("\n").filter(x=>x.startsWith("cinder_")).map(x=>x.slice(7).split(" ")));
+ if(!data.playing_players_total)throw Error();
+ document.querySelector("main").replaceChildren(...Object.entries(labels).map(([key,label])=>{
+ const box=document.createElement("section"),value=document.createElement("strong");
+ value.textContent=data[key]??"—";box.append(label,value);return box}));
+ samples.push(Number(data.playing_players_total));if(samples.length>60)samples.shift();
+ const max=Math.max(1,...samples);
+ document.querySelector("polyline").setAttribute("points",samples.map((v,i)=>[900-(samples.length-1-i)*15,136-132*v/max]).join(" "));
+ statusLine.textContent="Updated "+new Date().toLocaleTimeString()
+}catch{statusLine.textContent="Metrics unavailable · retrying"}
+setTimeout(refresh,5000)}
+refresh()
+</script></html>
